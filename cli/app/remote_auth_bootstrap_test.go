@@ -65,6 +65,19 @@ func (c *stubAuthBootstrapClient) CompleteBootstrap(_ context.Context, req *auth
 	return &authpb.BootstrapCompletion{AuthReady: true, Method: authpb.AuthMethod_AUTH_METHOD_OAUTH, ConnectionId: "test"}, nil
 }
 
+func (*stubAuthBootstrapClient) StartUsageLogin(_ context.Context, req *authpb.StartUsageLoginRequest) (*authpb.UsageLoginInstructions, error) {
+	return &authpb.UsageLoginInstructions{
+		ConnectionId:        req.GetConnectionId(),
+		LoginId:             "login-1",
+		VerificationUrl:     "https://provider.example/device",
+		PollIntervalSeconds: 1,
+	}, nil
+}
+
+func (*stubAuthBootstrapClient) PollUsageLogin(context.Context, *authpb.PollUsageLoginRequest) (*authpb.UsageLoginStatus, error) {
+	return &authpb.UsageLoginStatus{State: authpb.UsageLoginState_USAGE_LOGIN_STATE_PENDING}, nil
+}
+
 func TestRemoteAuthReadinessAllowsOptionalAuthForHeadlessClients(t *testing.T) {
 	connection := config.ConnectionID("connection")
 	remote := &stubAuthBootstrapClient{status: &authpb.BootstrapStatus{
