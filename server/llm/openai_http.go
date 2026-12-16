@@ -36,8 +36,9 @@ type DispatchAuthProvider interface {
 }
 
 type DispatchAuth struct {
-	Header string
-	Mode   OpenAIAuthMode
+	Header  string
+	Mode    OpenAIAuthMode
+	Headers http.Header
 }
 
 type OpenAIAuthMode struct {
@@ -48,6 +49,7 @@ type OpenAIAuthMode struct {
 type responsesDispatchPreparation struct {
 	authHeader   string
 	mode         OpenAIAuthMode
+	headers      http.Header
 	variant      ProviderVariantContract
 	providerCaps ProviderCapabilities
 	projection   *codexDispatchProjection
@@ -405,12 +407,13 @@ func (t *HTTPTransport) prepareDispatch(
 	if err := validateResponsesDispatchIdentity(sessionID, dispatch); err != nil {
 		return responsesDispatchPreparation{}, err
 	}
-	authHeader, mode, err := t.resolveAuth(ctx)
+	authHeader, mode, headers, err := t.resolveAuth(ctx)
 	if err != nil {
 		return responsesDispatchPreparation{}, err
 	}
 	preparation, err := t.projectDispatch(*sessionID, model, dispatch, fastMode, mode)
 	preparation.authHeader = authHeader
+	preparation.headers = headers
 	return preparation, err
 }
 
@@ -449,39 +452,34 @@ func (t *HTTPTransport) projectDispatch(sessionID string, model string, dispatch
 	}, nil
 }
 
-func (t *HTTPTransport) compactResponsesTriggerV2(ctx context.Context, request ResponsesRequest, authHeader string, mode OpenAIAuthMode, variant ProviderVariantContract, providerCaps ProviderCapabilities, windowTokens int, projection *codexDispatchProjection) (result ResponsesCompactionResponse, err error) {
-	payload, err := t.requestPayloadBuilder(providerCaps, variant.ResponsesPolicy).BuildCompactV2(request, mode)
+func (t *HTTPTransport) compactResponsesTriggerV2(ctx context.Context, request ResponsesRequest, preparation responsesDispatchPreparation, windowTokens int) (result ResponsesCompactionResponse, err error) {
+	variant := preparation.variant
+	payload, err := t.requestPayloadBuilder(preparation.providerCaps, variant.ResponsesPolicy).BuildCompactV2(request, preparation.mode)
 	if err != nil {
 		return ResponsesCompactionResponse{}, err
 	}
-	applyCodexClientMetadata(&payload, projection, nil)
+	applyCodexClientMetadata(&payload, preparation.projection, nil)
 	compressionOption := requestCompressionOption(variant)
 	service := responses.NewResponseService(
 		option.WithBaseURL(t.serviceBaseURL()),
 		option.WithHTTPClient(t.streamingHTTPClient()),
 		option.WithMaxRetries(0),
 	)
-	reqOpts := t.buildRequestOptions(request, responsesDispatchPreparation{authHeader: authHeader, mode: mode, variant: variant, providerCaps: providerCaps, projection: projection})
+	reqOpts := t.buildRequestOptions(request, preparation)
 	reqOpts = append(reqOpts, compressionOption)
 	var rawResp *http.Response
 	reqOpts = append(reqOpts, option.WithResponseInto(&rawResp))
 	watchdog := newStreamIdleWatchdog(ctx, t.Client.Timeout)
 	defer watchdog.stop()
-	requestEvidence := t.providerUsageRequestEvidence(
-		request,
-		responsesDispatchPreparation{mode: mode, variant: variant, providerCaps: providerCaps},
-		payload,
-	)
-	attempt := t.startProviderAttempt(ctx, request, responsesDispatchPreparation{
-		mode: mode, variant: variant, projection: projection,
-	}, requestEvidence.RequestedServiceTier, providerAttemptCompact)
+	requestEvidence := t.providerUsageRequestEvidence(request, preparation, payload)
+	attempt := t.startProviderAttempt(ctx, request, preparation, requestEvidence.RequestedServiceTier, providerAttemptCompact)
 	defer func() { attempt.finish(ctx, rawResp, err) }()
 	stream := service.NewStreaming(watchdog.ctx, payload, reqOpts...)
 	defer func() { _ = stream.Close() }()
 
 	accumulator := newResponseStreamAccumulator(StreamCallbacks{}, windowTokens, variant.ResponsesPolicy)
 	accumulator.attempt = attempt
-	turnStateObserver := codexTurnStateObserver(projection, request.CodexDispatch)
+	turnStateObserver := codexTurnStateObserver(preparation.projection, request.CodexDispatch)
 	headersObserved := false
 	observeCodexTurnStateResponseHeader(turnStateObserver, rawResp, &headersObserved)
 	for stream.Next() {
@@ -555,23 +553,23 @@ func (t *HTTPTransport) ProviderCapabilities(context.Context) (ProviderCapabilit
 	return t.providerCapabilitiesForVariant(t.registration.Variant), nil
 }
 
-func (t *HTTPTransport) resolveAuth(ctx context.Context) (string, OpenAIAuthMode, error) {
+func (t *HTTPTransport) resolveAuth(ctx context.Context) (string, OpenAIAuthMode, http.Header, error) {
 	if t.Auth == nil {
-		return "", OpenAIAuthMode{}, &AuthError{Err: auth.ErrAuthNotConfigured}
+		return "", OpenAIAuthMode{}, nil, &AuthError{Err: auth.ErrAuthNotConfigured}
 	}
 	result, err := t.Auth.ResolveDispatchAuth(ctx)
 	if err != nil {
 		var authErr *AuthError
 		if errors.As(err, &authErr) {
-			return "", OpenAIAuthMode{}, err
+			return "", OpenAIAuthMode{}, nil, err
 		}
-		return "", OpenAIAuthMode{}, &AuthError{Err: err}
+		return "", OpenAIAuthMode{}, nil, &AuthError{Err: err}
 	}
 	if result == nil {
-		return "", OpenAIAuthMode{}, nil
+		return "", OpenAIAuthMode{}, nil, nil
 	}
 	if strings.TrimSpace(result.Header) == "" {
-		return "", OpenAIAuthMode{}, &AuthError{Err: errors.New("dispatch credential is empty")}
+		return "", OpenAIAuthMode{}, nil, &AuthError{Err: errors.New("dispatch credential is empty")}
 	}
-	return result.Header, result.Mode, nil
+	return result.Header, result.Mode, result.Headers.Clone(), nil
 }

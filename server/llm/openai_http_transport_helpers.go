@@ -35,7 +35,20 @@ func (t *HTTPTransport) buildRequestOptions(request ResponsesRequest, preparatio
 }
 
 func (t *HTTPTransport) buildRequestHeaders(request ResponsesRequest, preparation responsesDispatchPreparation) http.Header {
-	headers := preparation.variant.ResponsesPolicy.requestHeaders(t.ProviderIdentifier, request, preparation)
+	headers := http.Header{}
+	for name, values := range preparation.headers {
+		canonical := http.CanonicalHeaderKey(name)
+		for _, value := range values {
+			headers.Add(canonical, value)
+		}
+	}
+	for name, values := range preparation.variant.ResponsesPolicy.requestHeaders(t.ProviderIdentifier, request, preparation) {
+		canonical := http.CanonicalHeaderKey(name)
+		headers.Del(canonical)
+		for _, value := range values {
+			headers.Add(canonical, value)
+		}
+	}
 	headers.Set("User-Agent", t.providerUserAgent())
 	if strings.TrimSpace(preparation.authHeader) != "" {
 		headers.Set("Authorization", preparation.authHeader)
