@@ -3,9 +3,9 @@ package status
 import (
 	"errors"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
-
 	authpb "core/shared/protoapi/gen/kent/api/auth"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -180,6 +180,110 @@ func TestSubscriptionProjectionPreservesUnavailableSignInClassificationAndDiagno
 	if projected.FailureClassification == nil || *projected.FailureClassification != classification ||
 		projected.Error != diagnostic {
 		t.Fatalf("subscription failure projection = %+v", projected)
+	}
+}
+
+func TestSubscriptionProjectionPreservesAllQuotaSources(t *testing.T) {
+	for _, source := range []authpb.SubscriptionQuotaSource{
+		authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_CHATGPT,
+		authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_GROK,
+		authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO,
+		authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD,
+	} {
+		source := source
+		projected := AuthStageFromResponse(&authpb.Status{
+			Subscription: &authpb.SubscriptionFacts{
+				Applicable:  true,
+				QuotaSource: &source,
+				Windows: []*authpb.SubscriptionWindowFacts{{
+					DurationSeconds: 5 * 3600,
+					UsedPercent:     15,
+				}},
+			},
+		}).Subscription
+		if !projected.Applicable || projected.QuotaSource == nil ||
+			*projected.QuotaSource != source || len(projected.Windows) != 1 ||
+			projected.Windows[0].UsedPercent != 15 {
+			t.Fatalf("quota source %v projection = %+v", source, projected)
+		}
+	}
+}
+
+func TestSubscriptionProjectionPreservesOpenCodeGoWindows(t *testing.T) {
+	source := authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO
+	rollingReset := time.Date(2026, time.December, 16, 10, 0, 0, 0, time.UTC)
+	weeklyReset := rollingReset.Add(7 * 24 * time.Hour)
+	monthlyReset := rollingReset.Add(30 * 24 * time.Hour)
+	projected := AuthStageFromResponse(&authpb.Status{
+		Subscription: &authpb.SubscriptionFacts{
+			Applicable:  true,
+			QuotaSource: &source,
+			Windows: []*authpb.SubscriptionWindowFacts{
+				{DurationSeconds: 5 * 3600, UsedPercent: 0, ResetAt: timestamppb.New(rollingReset)},
+				{DurationSeconds: 7 * 24 * 3600, UsedPercent: 3, ResetAt: timestamppb.New(weeklyReset)},
+				{DurationSeconds: 30 * 24 * 3600, UsedPercent: 21, ResetAt: timestamppb.New(monthlyReset)},
+			},
+		},
+	}).Subscription
+	if projected.QuotaSource == nil || *projected.QuotaSource != source || len(projected.Windows) != 3 {
+		t.Fatalf("OpenCode Go subscription = %+v", projected)
+	}
+	rolling, weekly, monthly := projected.Windows[0], projected.Windows[1], projected.Windows[2]
+	if rolling.UsedPercent != 0 || weekly.UsedPercent != 3 || monthly.UsedPercent != 21 ||
+		!rolling.ResetAt.Equal(rollingReset) || !weekly.ResetAt.Equal(weeklyReset) ||
+		!monthly.ResetAt.Equal(monthlyReset) {
+		t.Fatalf("OpenCode Go windows = %+v", projected.Windows)
+	}
+	for _, window := range projected.Windows {
+		if window.Label == "" {
+			t.Fatalf("OpenCode Go window label missing: %+v", projected.Windows)
+		}
+	}
+}
+
+func TestSubscriptionProjectionPreservesUsageSignInRequiredClassification(t *testing.T) {
+	source := authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD
+	classification := authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED
+	const diagnostic = "Qwen Cloud usage sign-in expired"
+	projected := AuthStageFromResponse(&authpb.Status{
+		Subscription: &authpb.SubscriptionFacts{
+			Applicable:            true,
+			QuotaSource:           &source,
+			FailureClassification: &classification,
+			Failure:               &authpb.StatusFailure{Cause: diagnostic},
+		},
+	}).Subscription
+	if !projected.Applicable || projected.QuotaSource == nil || *projected.QuotaSource != source ||
+		projected.FailureClassification == nil || *projected.FailureClassification != classification ||
+		projected.Error != diagnostic || len(projected.Windows) != 0 {
+		t.Fatalf("usage sign-in projection = %+v", projected)
+	}
+	if projected.Summary == "" || !strings.Contains(projected.Summary, diagnostic) {
+		t.Fatalf("usage sign-in summary = %q", projected.Summary)
+	}
+}
+
+func TestSubscriptionProjectionPreservesAllFailureClassifications(t *testing.T) {
+	source := authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO
+	for _, classification := range []authpb.SubscriptionFailureClassification{
+		authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD,
+		authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED,
+	} {
+		classification := classification
+		projected := AuthStageFromResponse(&authpb.Status{
+			Subscription: &authpb.SubscriptionFacts{
+				Applicable:            true,
+				QuotaSource:           &source,
+				FailureClassification: &classification,
+				Failure:               &authpb.StatusFailure{Cause: "lookup failed"},
+			},
+		}).Subscription
+		if !projected.Applicable || projected.FailureClassification == nil ||
+			*projected.FailureClassification != classification ||
+			projected.QuotaSource == nil || *projected.QuotaSource != source ||
+			projected.Error != "lookup failed" {
+			t.Fatalf("classification %v projection = %+v", classification, projected)
+		}
 	}
 }
 

@@ -98,17 +98,19 @@ func subscriptionInfoFromFacts(facts *authpb.SubscriptionFacts) SubscriptionInfo
 	if !facts.GetApplicable() {
 		return SubscriptionInfo{}
 	}
-	if facts.GetFailure() != nil {
+if facts.GetFailure() != nil {
 		cause := strings.TrimSpace(facts.GetFailure().GetCause())
-		summary := "Subscription unavailable: " + cause
-		if facts.GetFailureClassification() == authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD {
+		summary := "Subscription unavailable"
+		switch facts.GetFailureClassification() {
+		case authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD:
 			summary = "Quota unavailable for this sign-in method"
-			if cause != "" {
-				summary += ": " + cause
-			}
+		case authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED:
+			summary = "Usage sign-in required"
 		}
-		return SubscriptionInfo{
-			Applicable:            true,
+		if cause != "" {
+			summary += ": " + cause
+		}
+		return SubscriptionInfo{			Applicable:            true,
 			Summary:               summary,
 			Error:                 cause,
 			QuotaSource:           facts.QuotaSource,
