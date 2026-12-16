@@ -641,3 +641,107 @@ openai_base_url = "http://localhost:5678/v1"
 		t.Fatalf("inherited API access changed: %+v %v", access, err)
 	}
 }
+
+func TestConvertGlobalConnectionPreservesConfiguredHeadersAndUsage(t *testing.T) {
+	_, workspace, path := newConfigTestFile(t)
+	source := `provider_override = "openai"
+openai_base_url = "http://localhost:5678/v1"
+[connections.custom]
+protocol = "responses"
+endpoint = "http://localhost:1234/v1"
+environment_variable = "OPENCODE_API_KEY"
+headers = { "x-opencode-session" = "stable-session" }
+usage = "opencode-go"
+`
+	writeConfigTestFile(t, path, source)
+
+	selection := LegacyConnectionAnonymous
+	changed, err := ConvertGlobalConnections(path, &selection)
+	if err != nil || !changed {
+		t.Fatalf("convert: changed=%v error=%v", changed, err)
+	}
+	app := loadConfigTestApp(t, workspace, LoadOptions{})
+	existing := app.Settings.Connections["custom"]
+	if !reflect.DeepEqual(existing.Headers, map[string]string{"X-Opencode-Session": "stable-session"}) ||
+		existing.Usage == nil || *existing.Usage != ConnectionUsageOpenCodeGo {
+		t.Fatalf("conversion changed configured headers or usage: %+v", existing)
+	}
+	converted, err := app.Settings.SelectedConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if converted.Headers != nil || converted.Usage != nil ||
+		converted.Endpoint == nil || *converted.Endpoint != "http://localhost:5678/v1" {
+		t.Fatalf("converted connection inherited headers or usage: %+v", converted)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, preserved := range []string{
+		`headers = { "x-opencode-session" = "stable-session" }`,
+		`usage = "opencode-go"`,
+	} {
+		if !strings.Contains(string(got), preserved) {
+			t.Fatalf("conversion rewrote authored header/usage source %q: %s", preserved, got)
+		}
+	}
+}
+
+func TestConvertGlobalConnectionDoesNotReuseDefinitionWithDifferentHeaders(t *testing.T) {
+	_, workspace, path := newConfigTestFile(t)
+	writeConfigTestFile(t, path, `
+provider_override = "openai"
+openai_base_url = "http://localhost:1234/v1"
+[connections.openai-1]
+protocol = "responses"
+endpoint = "http://localhost:1234/v1"
+headers = { "x-opencode-session" = "stable-session" }
+`)
+	selection := LegacyConnectionAnonymous
+	if _, err := ConvertGlobalConnections(path, &selection); err != nil {
+		t.Fatal(err)
+	}
+
+	app := loadConfigTestApp(t, workspace, LoadOptions{})
+	if len(app.Settings.Connections) != 2 {
+		t.Fatalf("conversion reused a definition with different headers: %+v", app.Settings.Connections)
+	}
+	existing := app.Settings.Connections["openai-1"]
+	if !reflect.DeepEqual(existing.Headers, map[string]string{"X-Opencode-Session": "stable-session"}) {
+		t.Fatalf("existing definition changed: %+v", existing)
+	}
+	converted, err := app.Settings.SelectedConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if converted.Headers != nil {
+		t.Fatalf("converted anonymous connection inherited headers: %+v", converted)
+	}
+}
+
+func TestConvertGlobalConnectionRejectsMatchingDefinitionWithDifferentUsage(t *testing.T) {
+	_, _, path := newConfigTestFile(t)
+	source := `connection = "api"
+provider_override = "openai"
+openai_base_url = "http://localhost:1234/v1"
+[connections.api]
+protocol = "responses"
+endpoint = "http://localhost:1234/v1"
+environment_variable = "OPENCODE_API_KEY"
+usage = "opencode-go"
+`
+	writeConfigTestFile(t, path, source)
+
+	selection := LegacyConnectionAPIKey
+	if _, err := ConvertGlobalConnections(path, &selection); err == nil || !strings.Contains(err.Error(), "conflicts with old provider-access settings") {
+		t.Fatalf("conversion accepted a definition with different usage: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != source {
+		t.Fatalf("rejected conversion rewrote the file: %s", got)
+	}
+}
