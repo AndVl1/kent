@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -10,6 +11,8 @@ import (
 
 	"core/shared/config"
 	"core/shared/textutil"
+
+	"github.com/google/uuid"
 )
 
 var managerTestNow = time.Date(2026, time.January, 1, 10, 0, 0, 0, time.UTC)
@@ -102,6 +105,198 @@ func TestRemoveOAuthDeletesOnlySelectedConnection(t *testing.T) {
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("OAuth state after removal = %+v, want %+v", got, want)
+	}
+}
+
+func TestUsageCredentialPersistsAcrossReopenAndLegacyFilesLoad(t *testing.T) {
+	legacyPath := filepath.Join(t.TempDir(), "legacy-auth.json")
+	legacy := `{"connections":{"work":{"access_token":"oauth-access","refresh_token":"oauth-refresh"}}}`
+	if err := os.WriteFile(legacyPath, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	legacyStore := NewFileStore(legacyPath)
+	state := requireAuthState(t, legacyStore.Load)
+	if state.UsageConnections != nil || state.QwenDeviceClientID != nil {
+		t.Fatalf("legacy auth file produced auxiliary fields: %+v", state)
+	}
+	if err := legacyStore.Save(t.Context(), state); err != nil {
+		t.Fatal(err)
+	}
+	roundTripped := requireAuthState(t, legacyStore.Load)
+	if roundTripped.UsageConnections != nil || roundTripped.QwenDeviceClientID != nil {
+		t.Fatalf("legacy auth file changed after rewrite: %+v", roundTripped)
+	}
+
+	path := filepath.Join(t.TempDir(), "auth.json")
+	manager := NewManager(NewFileStore(path), nil)
+	credential := UsageCredential{AccessToken: "usage-access", ExpiresAt: managerTestNow.Add(time.Hour)}
+	if err := manager.SaveUsageCredential(t.Context(), "work", credential); err != nil {
+		t.Fatal(err)
+	}
+	clientID, err := manager.QwenDeviceClientID(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := uuid.Parse(clientID)
+	if err != nil || parsed.Version() != 4 {
+		t.Fatalf("device client ID = %q, want UUID v4", clientID)
+	}
+	repeated, err := manager.QwenDeviceClientID(t.Context())
+	if err != nil || repeated != clientID {
+		t.Fatalf("repeated device client ID = %q, %v, want stable %q", repeated, err, clientID)
+	}
+
+	reopened := newManager(NewFileStore(path), nil, func() time.Time { return managerTestNow })
+	gotCredential, err := reopened.UsageCredential(t.Context(), "work")
+	if err != nil || gotCredential != credential {
+		t.Fatalf("persisted usage credential = %+v, %v", gotCredential, err)
+	}
+	reopenedClientID, err := reopened.QwenDeviceClientID(t.Context())
+	if err != nil || reopenedClientID != clientID {
+		t.Fatalf("reopened device client ID = %q, %v, want %q", reopenedClientID, err, clientID)
+	}
+}
+
+func TestUsageCredentialRequiresSignInForMissingAndExpiredWithoutRefresh(t *testing.T) {
+	initial := testOAuthState()
+	credential := initial.Connections["work"]
+	credential.Expiry = textutil.Value(managerTestNow.Add(-time.Minute))
+	initial.Connections["work"] = credential
+	refreshes := 0
+	refresher := NewOAuthRefresher(func() time.Time { return managerTestNow }, time.Hour, func(context.Context, OAuthMethod) (OAuthMethod, error) {
+		refreshes++
+		return OAuthMethod{}, errors.New("unexpected refresh")
+	})
+	store := NewMemoryStore(initial)
+	manager := newManager(store, map[config.ConnectionProtocol]*OAuthRefresher{config.ConnectionChatGPT: refresher}, func() time.Time { return managerTestNow })
+
+	if _, err := manager.UsageCredential(t.Context(), "work"); !errors.Is(err, ErrUsageSignInRequired) {
+		t.Fatalf("missing usage credential error = %v", err)
+	}
+	expired := UsageCredential{AccessToken: "expired-access", ExpiresAt: managerTestNow}
+	if err := manager.SaveUsageCredential(t.Context(), "work", expired); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.UsageCredential(t.Context(), "work"); !errors.Is(err, ErrUsageSignInRequired) {
+		t.Fatalf("expired usage credential error = %v", err)
+	}
+	persisted := requireAuthState(t, store.Load)
+	if persisted.UsageConnections["work"] != expired {
+		t.Fatalf("expired usage credential was altered: %+v", persisted.UsageConnections["work"])
+	}
+
+	valid := UsageCredential{AccessToken: "valid-access", ExpiresAt: managerTestNow.Add(time.Hour)}
+	if err := manager.SaveUsageCredential(t.Context(), "work", valid); err != nil {
+		t.Fatal(err)
+	}
+	got, err := manager.UsageCredential(t.Context(), "work")
+	if err != nil || got != valid {
+		t.Fatalf("valid usage credential = %+v, %v", got, err)
+	}
+	if refreshes != 0 {
+		t.Fatalf("usage credential lookup performed %d OAuth refreshes", refreshes)
+	}
+}
+
+func TestRemoveUsageCredentialDeletesOnlySelectedConnection(t *testing.T) {
+	initial := EmptyState()
+	initial.UsageConnections = map[config.ConnectionID]UsageCredential{
+		"work":     {AccessToken: "work-usage", ExpiresAt: managerTestNow.Add(time.Hour)},
+		"personal": {AccessToken: "personal-usage", ExpiresAt: managerTestNow.Add(time.Hour)},
+	}
+	store := NewMemoryStore(initial)
+	manager := newManager(store, nil, func() time.Time { return managerTestNow })
+
+	if err := manager.RemoveUsageCredential(t.Context(), "work"); err != nil {
+		t.Fatal(err)
+	}
+	got := requireAuthState(t, store.Load)
+	want := map[config.ConnectionID]UsageCredential{
+		"personal": initial.UsageConnections["personal"],
+	}
+	if !reflect.DeepEqual(got.UsageConnections, want) {
+		t.Fatalf("usage credentials after removal = %+v, want %+v", got.UsageConnections, want)
+	}
+	if err := manager.RemoveUsageCredential(t.Context(), "work"); err != nil {
+		t.Fatalf("removing absent usage credential: %v", err)
+	}
+}
+
+func TestMemoryStoreClonesUsageState(t *testing.T) {
+	initial := EmptyState()
+	initial.UsageConnections = map[config.ConnectionID]UsageCredential{
+		"work": {AccessToken: "work-usage", ExpiresAt: managerTestNow.Add(time.Hour)},
+	}
+	initial.QwenDeviceClientID = textutil.Value("6f9d2f2e-4a2a-4e1b-9d0e-2a7c4f6a1b3c")
+	store := NewMemoryStore(initial)
+
+	loaded := requireAuthState(t, store.Load)
+	loaded.UsageConnections["work"] = UsageCredential{AccessToken: "mutated", ExpiresAt: managerTestNow.Add(time.Hour)}
+	loaded.UsageConnections["extra"] = UsageCredential{AccessToken: "extra", ExpiresAt: managerTestNow.Add(time.Hour)}
+	*loaded.QwenDeviceClientID = "00000000-0000-4000-8000-000000000000"
+
+	reloaded := requireAuthState(t, store.Load)
+	if !reflect.DeepEqual(reloaded, initial) {
+		t.Fatalf("memory store state mutated through returned copy: %+v", reloaded)
+	}
+
+	savedClientID := uuid.NewString()
+	next := EmptyState()
+	next.UsageConnections = map[config.ConnectionID]UsageCredential{
+		"work": {AccessToken: "replacement", ExpiresAt: managerTestNow.Add(time.Hour)},
+	}
+	next.QwenDeviceClientID = &savedClientID
+	want := EmptyState()
+	want.UsageConnections = map[config.ConnectionID]UsageCredential{
+		"work": {AccessToken: "replacement", ExpiresAt: managerTestNow.Add(time.Hour)},
+	}
+	want.QwenDeviceClientID = textutil.Value(savedClientID)
+	if err := store.Save(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+	next.UsageConnections["work"] = UsageCredential{AccessToken: "changed", ExpiresAt: managerTestNow.Add(time.Hour)}
+	*next.QwenDeviceClientID = "00000000-0000-4000-8000-000000000000"
+	saved := requireAuthState(t, store.Load)
+	if !reflect.DeepEqual(saved, want) {
+		t.Fatalf("memory store state mutated through saved input: %+v", saved)
+	}
+}
+
+func TestStateValidationForUsageFields(t *testing.T) {
+	valid := EmptyState()
+	valid.UsageConnections = map[config.ConnectionID]UsageCredential{
+		"work": {AccessToken: "usage-access", ExpiresAt: managerTestNow.Add(time.Hour)},
+	}
+	valid.QwenDeviceClientID = textutil.Value(uuid.NewString())
+	if err := valid.Validate(); err != nil {
+		t.Fatalf("valid usage state rejected: %v", err)
+	}
+
+	tests := map[string]func(*State){
+		"empty access token": func(state *State) {
+			state.UsageConnections = map[config.ConnectionID]UsageCredential{"work": {ExpiresAt: managerTestNow}}
+		},
+		"missing expiry": func(state *State) {
+			state.UsageConnections = map[config.ConnectionID]UsageCredential{"work": {AccessToken: "usage-access"}}
+		},
+		"invalid connection ID": func(state *State) {
+			state.UsageConnections = map[config.ConnectionID]UsageCredential{" ": {AccessToken: "usage-access", ExpiresAt: managerTestNow}}
+		},
+		"non-v4 client ID": func(state *State) {
+			state.QwenDeviceClientID = textutil.Value("6f9d2f2e-4a2a-1e1b-9d0e-2a7c4f6a1b3c")
+		},
+		"empty client ID": func(state *State) {
+			state.QwenDeviceClientID = textutil.Value("")
+		},
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			state := EmptyState()
+			mutate(&state)
+			if err := state.Validate(); err == nil {
+				t.Fatal("invalid usage state accepted")
+			}
+		})
 	}
 }
 
