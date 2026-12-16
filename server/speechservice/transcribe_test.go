@@ -17,6 +17,7 @@ type capturedSpeechRequest struct {
 	model    string
 	prompt   *string
 	keyterms []string
+	headers  http.Header
 }
 
 func newSpeechRequestServer(t *testing.T) (*httptest.Server, <-chan capturedSpeechRequest) {
@@ -27,7 +28,7 @@ func newSpeechRequestServer(t *testing.T) (*httptest.Server, <-chan capturedSpee
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		request := capturedSpeechRequest{model: r.FormValue("model")}
+		request := capturedSpeechRequest{model: r.FormValue("model"), headers: r.Header.Clone()}
 		if values, present := r.MultipartForm.Value["prompt"]; present {
 			request.prompt = &values[0]
 		}
@@ -63,7 +64,12 @@ func allocateSpeechInvocation(t *testing.T, configText, endpoint string) (Invoca
 
 func transcribeSpeechRequest(t *testing.T, invocation Invocation, requests <-chan capturedSpeechRequest) capturedSpeechRequest {
 	t.Helper()
-	transcript, err := transcribe(t.Context(), invocation, nil, llm.SpeechEncoding{MIMEType: "audio/mp4", Extension: "m4a"}, io.NopCloser(strings.NewReader("audio")))
+	return transcribeSpeechWithCredential(t, invocation, nil, requests)
+}
+
+func transcribeSpeechWithCredential(t *testing.T, invocation Invocation, credential *llm.DispatchAuth, requests <-chan capturedSpeechRequest) capturedSpeechRequest {
+	t.Helper()
+	transcript, err := transcribe(t.Context(), invocation, credential, llm.SpeechEncoding{MIMEType: "audio/mp4", Extension: "m4a"}, io.NopCloser(strings.NewReader("audio")))
 	if err != nil {
 		t.Fatalf("transcribe: %v", err)
 	}
@@ -73,6 +79,110 @@ func transcribeSpeechRequest(t *testing.T, invocation Invocation, requests <-cha
 	return <-requests
 }
 
+func TestTranscriptionSendsConnectionCustomHeaders(t *testing.T) {
+	server, requests := newSpeechRequestServer(t)
+	invocation, _ := allocateSpeechInvocation(t, `
+connection = "opencode"
+[connections.opencode]
+protocol = "responses"
+endpoint = "https://api.openai.com/v1"
+`, server.URL)
+
+	credential := &llm.DispatchAuth{
+		Header:  "Bearer test-key",
+		Headers: http.Header{"x-opencode-session": {"stable-session-id"}},
+	}
+	request := transcribeSpeechWithCredential(t, invocation, credential, requests)
+	if got := request.headers.Get("x-opencode-session"); got != "stable-session-id" {
+		t.Fatalf("x-opencode-session = %q, want configured value", got)
+	}
+	if got := request.headers.Get("Authorization"); got != "Bearer test-key" {
+		t.Fatalf("Authorization = %q, want auth credential", got)
+	}
+}
+
+func TestTranscriptionReservedHeadersKeepAuthAndProtocolPrecedence(t *testing.T) {
+	server, requests := newSpeechRequestServer(t)
+	invocation, _ := allocateSpeechInvocation(t, `
+connection = "opencode"
+[connections.opencode]
+protocol = "responses"
+endpoint = "https://api.openai.com/v1"
+`, server.URL)
+
+	credential := &llm.DispatchAuth{
+		Header: "Bearer test-key",
+		Headers: http.Header{
+			"x-opencode-session": {"stable-session-id"},
+			"Authorization":      {"Bearer custom-attempt"},
+			"Content-Type":       {"application/json"},
+			"User-Agent":         {"custom-agent/1.0"},
+		},
+	}
+	request := transcribeSpeechWithCredential(t, invocation, credential, requests)
+	if got := request.headers.Get("x-opencode-session"); got != "stable-session-id" {
+		t.Fatalf("x-opencode-session = %q, want configured value", got)
+	}
+	if got := request.headers.Get("Authorization"); got != "Bearer test-key" {
+		t.Fatalf("Authorization = %q, want auth-layer credential", got)
+	}
+	if got := request.headers.Get("Content-Type"); !strings.HasPrefix(got, "multipart/form-data; boundary=") {
+		t.Fatalf("Content-Type = %q, want multipart form data", got)
+	}
+	if got, want := request.headers.Get("User-Agent"), llm.ProviderUserAgent(config.Command); got != want {
+		t.Fatalf("User-Agent = %q, want %q", got, want)
+	}
+}
+
+func TestTranscriptionAuthlessCredentialDropsCustomAuthorization(t *testing.T) {
+	server, requests := newSpeechRequestServer(t)
+	invocation, _ := allocateSpeechInvocation(t, `
+connection = "opencode"
+[connections.opencode]
+protocol = "responses"
+endpoint = "https://api.openai.com/v1"
+`, server.URL)
+
+	credential := &llm.DispatchAuth{
+		Headers: http.Header{
+			"x-opencode-session": {"stable-session-id"},
+			"Authorization":      {"Bearer custom-attempt"},
+		},
+	}
+	request := transcribeSpeechWithCredential(t, invocation, credential, requests)
+	if got := request.headers.Get("x-opencode-session"); got != "stable-session-id" {
+		t.Fatalf("x-opencode-session = %q, want configured value", got)
+	}
+	if values := request.headers.Values("Authorization"); len(values) != 0 {
+		t.Fatalf("Authorization = %q, want absent for auth-less credential", values)
+	}
+}
+
+func TestTranscriptionFailureDoesNotExposeCustomHeaderValues(t *testing.T) {
+	const secret = "session-value-that-must-not-appear"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "provider rejected upload", http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+	invocation, _ := allocateSpeechInvocation(t, `
+connection = "opencode"
+[connections.opencode]
+protocol = "responses"
+endpoint = "https://api.openai.com/v1"
+`, server.URL)
+
+	credential := &llm.DispatchAuth{
+		Header:  "Bearer test-key",
+		Headers: http.Header{"x-opencode-session": {secret}},
+	}
+	_, err := transcribe(t.Context(), invocation, credential, llm.SpeechEncoding{MIMEType: "audio/mp4", Extension: "m4a"}, io.NopCloser(strings.NewReader("audio")))
+	if err == nil {
+		t.Fatal("transcribe succeeded, want provider rejection")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("transcription error exposes custom header value: %v", err)
+	}
+}
 func TestTranscriptionIncludesDefaultPromptForOpenAI(t *testing.T) {
 	server, requests := newSpeechRequestServer(t)
 	invocation, effectivePrompt := allocateSpeechInvocation(t, `
