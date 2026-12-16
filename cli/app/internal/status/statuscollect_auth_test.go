@@ -1,12 +1,12 @@
 package status
 
 import (
+	authpb "core/shared/protoapi/gen/kent/api/auth"
 	"errors"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
-	authpb "core/shared/protoapi/gen/kent/api/auth"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
 )

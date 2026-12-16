@@ -98,7 +98,7 @@ func subscriptionInfoFromFacts(facts *authpb.SubscriptionFacts) SubscriptionInfo
 	if !facts.GetApplicable() {
 		return SubscriptionInfo{}
 	}
-if facts.GetFailure() != nil {
+	if facts.GetFailure() != nil {
 		cause := strings.TrimSpace(facts.GetFailure().GetCause())
 		summary := "Subscription unavailable"
 		switch facts.GetFailureClassification() {
@@ -110,7 +110,7 @@ if facts.GetFailure() != nil {
 		if cause != "" {
 			summary += ": " + cause
 		}
-		return SubscriptionInfo{			Applicable:            true,
+		return SubscriptionInfo{Applicable: true,
 			Summary:               summary,
 			Error:                 cause,
 			QuotaSource:           facts.QuotaSource,
