@@ -365,6 +365,8 @@ func TestQwenDevicePollCompleteRejectsInvalidCredentialsWithoutLeakingToken(t *t
 		{name: "omitted expiry", body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret"}}}`},
 		{name: "malformed expiry", body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret","ExpireTime":"not-a-time"}}}`},
 		{name: "past expiry", body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret","ExpireTime":"` + past + `"}}}`},
+		{name: "unsuccessful envelope", body: `{"Success":false,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret","ExpireTime":"` + future + `"}}}`},
+		{name: "unsuccessful snake envelope", body: `{"success":false,"status":"complete","credentials":{"access_token":"usage-access-secret","expire_time":"` + future + `"}}}`},
 		{name: "unsupported status", body: `{"Success":true,"Data":{"Status":"surprise"}}`},
 		{name: "malformed json", body: `{`},
 	}
@@ -418,6 +420,8 @@ func TestQwenDevicePollHTTPFailuresMapTerminalSignalsAndSanitizeTokens(t *testin
 	}{
 		{name: "generic http failure", statusCode: http.StatusInternalServerError, body: `internal error`, wantError: true},
 		{name: "json slow down", statusCode: http.StatusTooManyRequests, body: `{"error":"slow_down"}`, wantStatus: QwenDevicePollSlowDown, wantInterval: 10 * time.Second},
+		{name: "json authorization pending", statusCode: http.StatusBadRequest, body: `{"error":"authorization_pending"}`, wantStatus: QwenDevicePollPending},
+		{name: "pascal authorization pending", statusCode: http.StatusBadRequest, body: `{"Success":false,"Data":{"Status":"authorization_pending"}}`, wantStatus: QwenDevicePollPending},
 		{name: "pascal access denied", statusCode: http.StatusForbidden, body: `{"Success":false,"Data":{"Status":"access_denied"}}`, wantStatus: QwenDevicePollDenied},
 		{name: "plain expired token", statusCode: http.StatusBadRequest, body: `expired_token`, wantStatus: QwenDevicePollExpired},
 		{name: "json expired token", statusCode: http.StatusBadRequest, body: `{"error":"expired_token"}`, wantStatus: QwenDevicePollExpired},

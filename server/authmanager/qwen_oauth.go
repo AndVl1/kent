@@ -284,8 +284,24 @@ func qwenDeviceRequestError(operation string, err error) error {
 	return errors.New(operation + " failed")
 }
 
-// qwenDeviceHTTPFailureOutcome interprets terminal device-flow signals that
-// the endpoint may deliver with a non-2xx status.
+// qwenDevicePollSignalOutcome maps statuses that resolve a poll without
+// credentials. complete is validated by the caller on the 2xx path so an error
+// response can never store a credential.
+func qwenDevicePollSignalOutcome(status QwenDevicePollStatus, interval time.Duration) (QwenDevicePollResult, bool) {
+	switch status {
+	case QwenDevicePollPending:
+		return QwenDevicePollResult{Status: status}, true
+	case QwenDevicePollSlowDown:
+		return QwenDevicePollResult{Status: status, PollInterval: interval + qwenSlowDownIncrement}, true
+	case QwenDevicePollDenied, QwenDevicePollExpired:
+		return QwenDevicePollResult{Status: status}, true
+	default:
+		return QwenDevicePollResult{}, false
+	}
+}
+
+// qwenDeviceHTTPFailureOutcome interprets device-flow signals that the
+// endpoint may deliver with a non-2xx status.
 func qwenDeviceHTTPFailureOutcome(body []byte, interval time.Duration) (QwenDevicePollResult, bool) {
 	raw := ""
 	var decoded qwenDevicePollResponse
@@ -298,14 +314,7 @@ func qwenDeviceHTTPFailureOutcome(body []byte, interval time.Duration) (QwenDevi
 	if !ok {
 		return QwenDevicePollResult{}, false
 	}
-	switch status {
-	case QwenDevicePollSlowDown:
-		return QwenDevicePollResult{Status: status, PollInterval: interval + qwenSlowDownIncrement}, true
-	case QwenDevicePollDenied, QwenDevicePollExpired:
-		return QwenDevicePollResult{Status: status}, true
-	default:
-		return QwenDevicePollResult{}, false
-	}
+	return qwenDevicePollSignalOutcome(status, interval)
 }
 
 func (c qwenOAuthClient) pollDevice(
@@ -369,6 +378,9 @@ func (c qwenOAuthClient) pollDevice(
 	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
 		return QwenDevicePollResult{}, fmt.Errorf("decode Qwen device token response: %w", err)
 	}
+	if decoded.Success != nil && !*decoded.Success {
+		return QwenDevicePollResult{}, errors.New("Qwen device token response was not successful")
+	}
 	rawStatus := decoded.rawStatus()
 	if rawStatus == "" {
 		// Upstream defaults absent statuses to authorization_pending.
@@ -378,36 +390,31 @@ func (c qwenOAuthClient) pollDevice(
 	if !ok {
 		return QwenDevicePollResult{}, errors.New("Qwen device token response returned an unsupported status")
 	}
-	switch status {
-	case QwenDevicePollPending:
-		return QwenDevicePollResult{Status: status}, nil
-	case QwenDevicePollSlowDown:
-		return QwenDevicePollResult{Status: status, PollInterval: interval + qwenSlowDownIncrement}, nil
-	case QwenDevicePollDenied, QwenDevicePollExpired:
-		return QwenDevicePollResult{Status: status}, nil
-	case QwenDevicePollComplete:
-		credentials := decoded.credentials()
-		accessToken := credentials.accessToken()
-		if strings.TrimSpace(accessToken) == "" {
-			return QwenDevicePollResult{}, errors.New("Qwen device token completion omitted the access token")
-		}
-		expireRaw := strings.TrimSpace(credentials.expireTime())
-		if expireRaw == "" {
-			return QwenDevicePollResult{}, errors.New("Qwen device token completion omitted the credential expiry")
-		}
-		expiresAt, err := time.Parse(time.RFC3339, expireRaw)
-		if err != nil {
-			return QwenDevicePollResult{}, errors.New("Qwen device credential expiry is invalid")
-		}
-		if !expiresAt.After(c.currentTime()) {
-			return QwenDevicePollResult{}, errors.New("Qwen device credential expiry must be in the future")
-		}
-		credential := UsageCredential{AccessToken: accessToken, ExpiresAt: expiresAt.UTC()}
-		if err := manager.SaveUsageCredential(ctx, connectionID, credential); err != nil {
-			return QwenDevicePollResult{}, fmt.Errorf("store Qwen usage credential: %w", err)
-		}
-		return QwenDevicePollResult{Status: status}, nil
-	default:
+	if outcome, ok := qwenDevicePollSignalOutcome(status, interval); ok {
+		return outcome, nil
+	}
+	if status != QwenDevicePollComplete {
 		return QwenDevicePollResult{}, errors.New("Qwen device token response returned an unsupported status")
 	}
+	credentials := decoded.credentials()
+	accessToken := credentials.accessToken()
+	if strings.TrimSpace(accessToken) == "" {
+		return QwenDevicePollResult{}, errors.New("Qwen device token completion omitted the access token")
+	}
+	expireRaw := strings.TrimSpace(credentials.expireTime())
+	if expireRaw == "" {
+		return QwenDevicePollResult{}, errors.New("Qwen device token completion omitted the credential expiry")
+	}
+	expiresAt, err := time.Parse(time.RFC3339, expireRaw)
+	if err != nil {
+		return QwenDevicePollResult{}, errors.New("Qwen device credential expiry is invalid")
+	}
+	if !expiresAt.After(c.currentTime()) {
+		return QwenDevicePollResult{}, errors.New("Qwen device credential expiry must be in the future")
+	}
+	credential := UsageCredential{AccessToken: accessToken, ExpiresAt: expiresAt.UTC()}
+	if err := manager.SaveUsageCredential(ctx, connectionID, credential); err != nil {
+		return QwenDevicePollResult{}, fmt.Errorf("store Qwen usage credential: %w", err)
+	}
+	return QwenDevicePollResult{Status: QwenDevicePollComplete}, nil
 }
