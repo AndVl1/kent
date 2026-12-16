@@ -366,6 +366,57 @@ func TestGenerateMergesConnectionCustomHeadersWithDeterministicPrecedence(t *tes
 	}
 }
 
+func TestGenerateSendsCustomHeadersWithoutAuthorizationForAuthlessDispatch(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured <- r.Header.Clone()
+		if err := json.NewDecoder(r.Body).Decode(&map[string]any{}); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeCompletedResponseSSE(w)
+	}))
+	t.Cleanup(server.Close)
+
+	auth := customHeaderAuth{headers: http.Header{"x-opencode-session": {"opencode-session-constant"}}}
+	transport := newTestHTTPTransport(t, auth, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value(server.URL)}))
+	transport.Client = server.Client()
+
+	if _, err := transport.Generate(context.Background(), ResponsesRequest{
+		Model: "gpt-6-sol", ReasoningEffort: "high", ToolChoiceMode: ToolChoiceModeAutomatic, SessionID: textutil.Value("session-1"),
+		Items: PrepareResponsesInputItems([]ResponseItem{{Type: ResponseItemTypeMessage, Role: textutil.Value(RoleUser), Content: textutil.Value("hello")}}),
+	}, StreamCallbacks{}); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	headers := <-captured
+	if got := headers.Get("x-opencode-session"); got != "opencode-session-constant" {
+		t.Fatalf("x-opencode-session = %q, want configured custom header", got)
+	}
+	if values := headers.Values("Authorization"); len(values) != 0 {
+		t.Fatalf("Authorization = %q, want absent for auth-less dispatch", values)
+	}
+}
+
+func TestGenerateRejectsDispatchWithoutCredentialOrHeaders(t *testing.T) {
+	networkCalls := atomic.Int32{}
+	transport := newTestHTTPTransport(t, customHeaderAuth{}, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value("https://compatible.example/v1")}))
+	transport.Client = &http.Client{Transport: httpclient.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+		networkCalls.Add(1)
+		return nil, errors.New("unexpected network request")
+	})}
+
+	_, err := transport.Generate(context.Background(), ResponsesRequest{
+		Model: "gpt-6-sol", ReasoningEffort: "high", ToolChoiceMode: ToolChoiceModeAutomatic, SessionID: textutil.Value("session-1"),
+		Items: PrepareResponsesInputItems([]ResponseItem{{Type: ResponseItemTypeMessage, Role: textutil.Value(RoleUser), Content: textutil.Value("hello")}}),
+	}, StreamCallbacks{})
+	if !IsAuthenticationError(err) {
+		t.Fatalf("error = %v, want authentication error", err)
+	}
+	if got := networkCalls.Load(); got != 0 {
+		t.Fatalf("network calls = %d, want 0", got)
+	}
+}
+
 func TestSequentialSessionRequestsKeepStableCustomSessionHeader(t *testing.T) {
 	captured := make(chan http.Header, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

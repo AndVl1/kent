@@ -568,7 +568,7 @@ func (t *HTTPTransport) resolveAuth(ctx context.Context) (string, OpenAIAuthMode
 	if result == nil {
 		return "", OpenAIAuthMode{}, nil, nil
 	}
-	if strings.TrimSpace(result.Header) == "" {
+	if strings.TrimSpace(result.Header) == "" && len(result.Headers) == 0 {
 		return "", OpenAIAuthMode{}, nil, &AuthError{Err: errors.New("dispatch credential is empty")}
 	}
 	return result.Header, result.Mode, result.Headers.Clone(), nil
