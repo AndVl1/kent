@@ -39,6 +39,10 @@ func registerBootstrapGatewayBinaryBindings(bindings map[string]gatewayBinaryBin
 			func() *authpb.CompleteBootstrapRequest { return &authpb.CompleteBootstrapRequest{} }, invokeBinaryAuthCompleteBootstrap, binaryAuthFailure),
 		registerBootstrapUnary(bindings, authService, "GetStatus", gatewayBinaryPreCoreOrdinary,
 			func() *authpb.GetStatusRequest { return &authpb.GetStatusRequest{} }, invokeBinaryAuthStatus, binaryAuthReadinessFailure),
+		registerBootstrapUnary(bindings, authService, "StartUsageLogin", gatewayBinaryPreCoreOrdinary,
+			func() *authpb.StartUsageLoginRequest { return &authpb.StartUsageLoginRequest{} }, invokeBinaryAuthStartUsageLogin, usageLoginFailure),
+		registerBootstrapUnary(bindings, authService, "PollUsageLogin", gatewayBinaryPreCoreOrdinary,
+			func() *authpb.PollUsageLoginRequest { return &authpb.PollUsageLoginRequest{} }, invokeBinaryAuthPollUsageLogin, usageLoginFailure),
 		registerBootstrapUnary(bindings, onboardingService, "Finalize", gatewayBinaryPreCoreOrdinary,
 			func() *onboardingpb.FinalizeRequest { return &onboardingpb.FinalizeRequest{} }, invokeBinaryOnboardingFinalize, binaryOnboardingFinalizeFailure),
 		registerBootstrapUnary(bindings, capabilityService, "GetFacts", gatewayBinaryPreCoreOrdinary,
@@ -148,6 +152,52 @@ func invokeBinaryAuthCompleteBootstrap(
 		return nil, err
 	}
 	return success, nil
+}
+
+type usageLoginClient interface {
+	StartUsageLogin(context.Context, *authpb.StartUsageLoginRequest) (*authpb.UsageLoginInstructions, error)
+	PollUsageLogin(context.Context, *authpb.PollUsageLoginRequest) (*authpb.UsageLoginStatus, error)
+}
+
+func invokeBinaryAuthStartUsageLogin(
+	g *Gateway,
+	ctx context.Context,
+	_ *connectionState,
+	message *authpb.StartUsageLoginRequest,
+) (*authpb.UsageLoginInstructions, error) {
+	client := g.deps.AuthBootstrapClient()
+	if client == nil {
+		return nil, serverapi.ErrServerAuthRequired
+	}
+	usageClient, ok := client.(usageLoginClient)
+	if !ok {
+		return nil, errors.New("usage login client is required")
+	}
+	return usageClient.StartUsageLogin(ctx, message)
+}
+
+func invokeBinaryAuthPollUsageLogin(
+	g *Gateway,
+	ctx context.Context,
+	_ *connectionState,
+	message *authpb.PollUsageLoginRequest,
+) (*authpb.UsageLoginStatus, error) {
+	client := g.deps.AuthBootstrapClient()
+	if client == nil {
+		return nil, serverapi.ErrServerAuthRequired
+	}
+	usageClient, ok := client.(usageLoginClient)
+	if !ok {
+		return nil, errors.New("usage login client is required")
+	}
+	return usageClient.PollUsageLogin(ctx, message)
+}
+
+func usageLoginFailure(err error) proto.Message {
+	if failure := protoapi.ConnectionFailureToProto(err); failure != nil {
+		return failure
+	}
+	return binaryInternalFailure(err)
 }
 
 func invokeBinaryAuthStatus(

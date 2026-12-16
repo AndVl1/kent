@@ -1,6 +1,7 @@
 package protoapi_test
 
 import (
+	"strings"
 	"testing"
 
 	"core/shared/config"
@@ -68,6 +69,100 @@ func TestConnectionFromProtoPersistsDeepSeekBase(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("accepted a non-absolute DeepSeek base")
+	}
+}
+
+func TestConnectionUsageSurvivesProtoTransport(t *testing.T) {
+	endpoint := "http://localhost:1234/v1"
+	env := "OPENCODE_API_KEY"
+	for _, usage := range []config.ConnectionUsage{config.ConnectionUsageOpenCodeGo, config.ConnectionUsageQwenCloud} {
+		connection := config.ProviderConnection{
+			Protocol:            config.ConnectionResponses,
+			Endpoint:            &endpoint,
+			EnvironmentVariable: &env,
+			Usage:               &usage,
+		}
+		wire := protoapi.ConnectionToProto("opencode-go", connection)
+		if wire.Usage == nil {
+			t.Fatalf("wire usage for %q = nil", usage)
+		}
+		if err := protoapi.Validate(wire); err != nil {
+			t.Fatalf("validate usage %q: %v", usage, err)
+		}
+		id, received, err := protoapi.ConnectionFromProto(wire)
+		if err != nil {
+			t.Fatalf("ConnectionFromProto usage %q: %v", usage, err)
+		}
+		if id != "opencode-go" || received.Usage == nil || *received.Usage != usage {
+			t.Fatalf("round-trip connection = (%q, %v), want (%q, %q)", id, received.Usage, "opencode-go", usage)
+		}
+	}
+}
+
+func TestConnectionWithoutUsageOmitsProtoUsage(t *testing.T) {
+	endpoint := "http://localhost:1234/v1"
+	wire := protoapi.ConnectionToProto("local", config.ProviderConnection{
+		Protocol: config.ConnectionResponses,
+		Endpoint: &endpoint,
+	})
+	if wire.Usage != nil {
+		t.Fatalf("wire usage = %v, want absent", *wire.Usage)
+	}
+	_, received, err := protoapi.ConnectionFromProto(wire)
+	if err != nil {
+		t.Fatalf("ConnectionFromProto: %v", err)
+	}
+	if received.Usage != nil {
+		t.Fatalf("received usage = %q, want absent", *received.Usage)
+	}
+}
+
+func TestConnectionUsageProtoValidation(t *testing.T) {
+	endpoint := "http://localhost:1234/v1"
+	env := "OPENCODE_API_KEY"
+	usage := authpb.ConnectionUsage_CONNECTION_USAGE_QWEN_CLOUD
+	if err := protoapi.Validate(&authpb.ConnectionDefinition{
+		Id: "qwen", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
+		Endpoint: &endpoint, EnvironmentVariable: &env, Usage: &usage,
+	}); err != nil {
+		t.Fatalf("API-key Responses connection with usage rejected: %v", err)
+	}
+	unspecified := authpb.ConnectionUsage_CONNECTION_USAGE_UNSPECIFIED
+	for name, definition := range map[string]*authpb.ConnectionDefinition{
+		"missing environment variable": {
+			Id: "qwen", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
+			Endpoint: &endpoint, Usage: &usage,
+		},
+		"non-Responses protocol": {
+			Id: "qwen", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_GROK_API_KEY,
+			EnvironmentVariable: &env, Usage: &usage,
+		},
+		"unspecified usage": {
+			Id: "qwen", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
+			Endpoint: &endpoint, EnvironmentVariable: &env, Usage: &unspecified,
+		},
+	} {
+		if err := protoapi.Validate(definition); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+func TestConnectionHeadersDoNotEnterProto(t *testing.T) {
+	endpoint := "http://localhost:1234/v1"
+	wire := protoapi.ConnectionToProto("opencode-go", config.ProviderConnection{
+		Protocol: config.ConnectionResponses,
+		Endpoint: &endpoint,
+		Headers:  map[string]string{"x-opencode-session": "session-secret-value"},
+	})
+	encoded, err := protoapi.Marshal(wire)
+	if err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	for _, secret := range []string{"x-opencode-session", "session-secret-value"} {
+		if strings.Contains(string(encoded), secret) {
+			t.Fatalf("serialized connection contains %q", secret)
+		}
 	}
 }
 
