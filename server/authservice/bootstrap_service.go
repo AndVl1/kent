@@ -23,10 +23,16 @@ type BootstrapService struct {
 	pending      atomic.Pointer[pendingConnection]
 	connections  *ConnectionResolver
 	oauthOptions auth.OpenAIOAuthOptions
+	usageMu      sync.Mutex
+	usageLogins  map[config.ConnectionID]*pendingUsageLogin
+	now          func() time.Time
 }
 
 func NewBootstrapService(ctx context.Context, connections *ConnectionResolver, oauthOptions auth.OpenAIOAuthOptions) *BootstrapService {
-	return &BootstrapService{ctx: ctx, connections: connections, oauthOptions: oauthOptions}
+	return &BootstrapService{
+		ctx: ctx, connections: connections, oauthOptions: oauthOptions,
+		usageLogins: make(map[config.ConnectionID]*pendingUsageLogin), now: time.Now,
+	}
 }
 
 func (s *BootstrapService) GetBootstrapStatus(ctx context.Context, req *authpb.GetBootstrapStatusRequest) (*authpb.BootstrapStatus, error) {

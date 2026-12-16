@@ -263,6 +263,26 @@ func (c *Remote) CompleteBootstrap(ctx context.Context, req *authpb.CompleteBoot
 	return resp, nil
 }
 
+func (c *Remote) StartUsageLogin(ctx context.Context, req *authpb.StartUsageLoginRequest) (*authpb.UsageLoginInstructions, error) {
+	return callGeneratedBinary(c, ctx,
+		bootstrapMethod(authpb.File_kent_api_auth_auth_proto, "AuthService", "StartUsageLogin"),
+		req,
+		&authpb.StartUsageLoginResult{},
+		func(failure *authpb.UsageLoginError) error {
+			return authGeneratedError(failure.Code, failure.GetInternalFailure(), failure.GetConnectionFailure())
+		})
+}
+
+func (c *Remote) PollUsageLogin(ctx context.Context, req *authpb.PollUsageLoginRequest) (*authpb.UsageLoginStatus, error) {
+	return callGeneratedBinary(c, ctx,
+		bootstrapMethod(authpb.File_kent_api_auth_auth_proto, "AuthService", "PollUsageLogin"),
+		req,
+		&authpb.PollUsageLoginResult{},
+		func(failure *authpb.UsageLoginError) error {
+			return authGeneratedError(failure.Code, failure.GetInternalFailure(), failure.GetConnectionFailure())
+		})
+}
+
 func (c *Remote) GetStatus(ctx context.Context, req *authpb.GetStatusRequest) (*authpb.Status, error) {
 	return callGeneratedBinary(c, ctx,
 		bootstrapMethod(authpb.File_kent_api_auth_auth_proto, "AuthService", "GetStatus"),
@@ -745,6 +765,7 @@ func dialConfiguredRemote(ctx context.Context, cfg config.Connection, intent *re
 }
 
 var _ apicontract.ProjectViewService = (*Remote)(nil)
+var _ apicontract.AuthBootstrapService = (*Remote)(nil)
 var _ apicontract.AuthStatusService = (*Remote)(nil)
 var _ apicontract.ChatContextService = (*Remote)(nil)
 var _ apicontract.SessionLaunchService = (*Remote)(nil)

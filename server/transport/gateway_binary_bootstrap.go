@@ -154,11 +154,6 @@ func invokeBinaryAuthCompleteBootstrap(
 	return success, nil
 }
 
-type usageLoginClient interface {
-	StartUsageLogin(context.Context, *authpb.StartUsageLoginRequest) (*authpb.UsageLoginInstructions, error)
-	PollUsageLogin(context.Context, *authpb.PollUsageLoginRequest) (*authpb.UsageLoginStatus, error)
-}
-
 func invokeBinaryAuthStartUsageLogin(
 	g *Gateway,
 	ctx context.Context,
@@ -169,11 +164,7 @@ func invokeBinaryAuthStartUsageLogin(
 	if client == nil {
 		return nil, serverapi.ErrServerAuthRequired
 	}
-	usageClient, ok := client.(usageLoginClient)
-	if !ok {
-		return nil, errors.New("usage login client is required")
-	}
-	return usageClient.StartUsageLogin(ctx, message)
+	return client.StartUsageLogin(ctx, message)
 }
 
 func invokeBinaryAuthPollUsageLogin(
@@ -186,11 +177,7 @@ func invokeBinaryAuthPollUsageLogin(
 	if client == nil {
 		return nil, serverapi.ErrServerAuthRequired
 	}
-	usageClient, ok := client.(usageLoginClient)
-	if !ok {
-		return nil, errors.New("usage login client is required")
-	}
-	return usageClient.PollUsageLogin(ctx, message)
+	return client.PollUsageLogin(ctx, message)
 }
 
 func usageLoginFailure(err error) proto.Message {
