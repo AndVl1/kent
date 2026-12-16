@@ -61,9 +61,14 @@ func (s *StatusService) GetStatus(ctx context.Context, req *authpb.GetStatusRequ
 		return nil, err
 	}
 	capabilities := registration.Variant.Capabilities
+	usageFacts, err := statusConnectionUsage(definition.Usage)
+	if err != nil {
+		return nil, err
+	}
 	facts := &authpb.StatusFacts{
 		ConnectionId: string(snapshot.connection.ID), Method: authstatus.ConnectionAuthMethod(definition),
 		Provider: authstatus.ProviderFacts(capabilities.ProviderID, capabilities.IsOpenAIFirstParty, definition),
+		Usage:    usageFacts,
 	}
 	if req.SessionId != nil {
 		facts.SessionConnection, err = authstatus.SessionConnection(snapshot.settings, &snapshot.connection.ID)
@@ -91,7 +96,7 @@ func (s *StatusService) GetStatus(ctx context.Context, req *authpb.GetStatusRequ
 	return &authpb.Status{
 		Resolution: resolution,
 		Subscription: subscriptionStatus(
-			ctx, snapshot.oauth, definition.Protocol, req.SkipSubscriptionUsage,
+			ctx, snapshot, s.connections.apiKey, req.SkipSubscriptionUsage,
 		),
 	}, nil
 }
@@ -103,16 +108,42 @@ func unavailableStatus(err error) *authpb.Status {
 	}
 }
 
+type statusAPIKeyResolver func(id config.ConnectionID, variable string) (string, error)
+
+func statusConnectionUsage(usage *config.ConnectionUsage) (*authpb.ConnectionUsage, error) {
+	if usage == nil {
+		return nil, nil
+	}
+	switch *usage {
+	case config.ConnectionUsageOpenCodeGo:
+		value := authpb.ConnectionUsage_CONNECTION_USAGE_OPENCODE_GO
+		return &value, nil
+	case config.ConnectionUsageQwenCloud:
+		value := authpb.ConnectionUsage_CONNECTION_USAGE_QWEN_CLOUD
+		return &value, nil
+	default:
+		return nil, fmt.Errorf("unsupported connection usage %q", *usage)
+	}
+}
+
 func subscriptionStatus(
 	ctx context.Context,
-	credential *auth.OAuthMethod,
-	protocol config.ConnectionProtocol,
+	snapshot connectionSnapshot,
+	resolveAPIKey statusAPIKeyResolver,
 	skipUsage bool,
 ) *authpb.SubscriptionFacts {
-	if credential == nil || skipUsage {
+	if skipUsage {
 		return &authpb.SubscriptionFacts{}
 	}
-	switch protocol {
+	definition := snapshot.connection.Definition
+	if definition.Usage != nil && *definition.Usage == config.ConnectionUsageOpenCodeGo {
+		return openCodeGoSubscriptionFacts(ctx, snapshot, resolveAPIKey)
+	}
+	credential := snapshot.oauth
+	if credential == nil {
+		return &authpb.SubscriptionFacts{}
+	}
+	switch definition.Protocol {
 	case config.ConnectionChatGPT:
 		return chatGPTSubscriptionStatus(ctx, *credential)
 	case config.ConnectionGrokCLIProxy, config.ConnectionGrokOAuthAPI:
@@ -210,7 +241,7 @@ func fetchUsagePayload(ctx context.Context, baseURL string, credential auth.OAut
 		return usagePayload{}, err
 	}
 	request.Header.Set("Authorization", authorization)
-	request.Header.Set("User-Agent", "kent/dev")
+	request.Header.Set("User-Agent", statusUserAgent)
 	if accountID := strings.TrimSpace(credential.AccountID); accountID != "" {
 		request.Header.Set("ChatGPT-Account-Id", accountID)
 	}
@@ -275,7 +306,7 @@ func fetchGrokBillingPayload(ctx context.Context, credential auth.OAuthMethod) (
 		return grokBillingPayload{}, err
 	}
 	request.Header.Set("Authorization", authorization)
-	request.Header.Set("User-Agent", "kent/dev")
+	request.Header.Set("User-Agent", statusUserAgent)
 	return fetchStatusPayload[grokBillingPayload](request, "billing")
 }
 
