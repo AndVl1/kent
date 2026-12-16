@@ -4,12 +4,15 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"core/shared/config"
 )
 
 func qwenTestClient(server *httptest.Server) qwenOAuthClient {
@@ -177,5 +180,395 @@ func TestQwenDeviceStartRequiresClientID(t *testing.T) {
 	}
 	if requests != 0 {
 		t.Fatalf("startDevice() issued %d requests without a client ID", requests)
+	}
+}
+
+type qwenRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f qwenRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func newQwenPollManager() (*Manager, *MemoryStore) {
+	store := NewMemoryStore(EmptyState())
+	return NewManager(store, nil), store
+}
+
+func qwenPollAuthorization() QwenDeviceAuthorization {
+	return QwenDeviceAuthorization{
+		DeviceToken:     "device-token-secret",
+		CodeVerifier:    "verifier-secret",
+		VerificationURL: "https://chat.qwen.ai/device?code=abc",
+		PollInterval:    5 * time.Second,
+		ExpiresAt:       time.Now().UTC().Add(15 * time.Minute),
+	}
+}
+
+func assertNoQwenSecret(t *testing.T, label string, text string) {
+	t.Helper()
+	for _, secret := range []string{"device-token-secret", "verifier-secret", "usage-access-secret"} {
+		if strings.Contains(text, secret) {
+			t.Fatalf("%s leaked %q: %s", label, secret, text)
+		}
+	}
+}
+
+func testQwenPollRequest(t *testing.T, handler http.HandlerFunc) (*httptest.Server, qwenOAuthClient) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return server, qwenTestClient(server)
+}
+
+func TestQwenDevicePollStatusesAndSlowDownInterval(t *testing.T) {
+	tests := []struct {
+		name         string
+		body         string
+		wantStatus   QwenDevicePollStatus
+		wantInterval time.Duration
+	}{
+		{
+			name:       "authorization pending",
+			body:       `{"Success":true,"Data":{"Status":"authorization_pending"}}`,
+			wantStatus: QwenDevicePollPending,
+		},
+		{
+			name:         "slow down",
+			body:         `{"Success":true,"Data":{"Status":"slow_down"}}`,
+			wantStatus:   QwenDevicePollSlowDown,
+			wantInterval: 10 * time.Second,
+		},
+		{
+			name:       "snake authorization pending",
+			body:       `{"status":"authorization_pending"}`,
+			wantStatus: QwenDevicePollPending,
+		},
+		{
+			name:         "snake slow down",
+			body:         `{"status":"slow_down"}`,
+			wantStatus:   QwenDevicePollSlowDown,
+			wantInterval: 10 * time.Second,
+		},
+		{
+			name:       "access denied",
+			body:       `{"Success":true,"Data":{"Status":"access_denied"}}`,
+			wantStatus: QwenDevicePollDenied,
+		},
+		{
+			name:       "expired token",
+			body:       `{"status":"expired_token"}`,
+			wantStatus: QwenDevicePollExpired,
+		},
+		{
+			name:       "absent status defaults to pending",
+			body:       `{"Success":true,"Data":{}}`,
+			wantStatus: QwenDevicePollPending,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var method, path string
+			var query url.Values
+			server, client := testQwenPollRequest(t, func(w http.ResponseWriter, r *http.Request) {
+				method, path, query = r.Method, r.URL.Path, r.URL.Query()
+				_, _ = w.Write([]byte(test.body))
+			})
+			defer server.Close()
+			manager, store := newQwenPollManager()
+
+			result, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+			if err != nil {
+				t.Fatalf("pollDevice() error = %v", err)
+			}
+			if method != http.MethodPost || path != "/cli/device/token" {
+				t.Fatalf("request = %s %s, want POST /cli/device/token", method, path)
+			}
+			if query.Get("client_id") != "client-id" ||
+				query.Get("token") != "device-token-secret" ||
+				query.Get("code_verifier") != "verifier-secret" {
+				t.Fatalf("poll query = %v", query)
+			}
+			if result.Status != test.wantStatus || result.PollInterval != test.wantInterval {
+				t.Fatalf("result = %+v, want status %q interval %v", result, test.wantStatus, test.wantInterval)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertNoQwenSecret(t, "poll result", string(encoded))
+			state, err := store.Load(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(state.UsageConnections) != 0 {
+				t.Fatalf("non-complete poll stored credentials: %+v", state.UsageConnections)
+			}
+		})
+	}
+}
+
+func TestQwenDevicePollCompleteStoresCredentialWithoutReturningToken(t *testing.T) {
+	expiresAt := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	tests := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "pascal shape",
+			body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret","ExpireTime":"` + expiresAt.Format(time.RFC3339) + `"}}}`,
+		},
+		{
+			name: "snake shape",
+			body: `{"status":"complete","credentials":{"access_token":"usage-access-secret","expire_time":"` + expiresAt.Format(time.RFC3339) + `"}}`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server, client := testQwenPollRequest(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(test.body))
+			})
+			defer server.Close()
+			manager, _ := newQwenPollManager()
+
+			result, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+			if err != nil {
+				t.Fatalf("pollDevice() error = %v", err)
+			}
+			if result.Status != QwenDevicePollComplete || result.PollInterval != 0 {
+				t.Fatalf("result = %+v, want complete without interval", result)
+			}
+			encoded, err := json.Marshal(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertNoQwenSecret(t, "poll result", string(encoded))
+
+			credential, err := manager.UsageCredential(t.Context(), "work")
+			if err != nil {
+				t.Fatalf("UsageCredential() error = %v", err)
+			}
+			if credential.AccessToken != "usage-access-secret" || !credential.ExpiresAt.Equal(expiresAt) {
+				t.Fatalf("stored credential = %+v, want expiry %v", credential, expiresAt)
+			}
+		})
+	}
+}
+
+func TestQwenDevicePollCompleteRejectsInvalidCredentialsWithoutLeakingToken(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	past := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	tests := []struct {
+		name string
+		body string
+	}{
+		{name: "omitted credentials", body: `{"Success":true,"Data":{"Status":"complete"}}`},
+		{name: "omitted access token", body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"ExpireTime":"` + future + `"}}}`},
+		{name: "blank access token", body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":" ","ExpireTime":"` + future + `"}}}`},
+		{name: "omitted expiry", body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret"}}}`},
+		{name: "malformed expiry", body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret","ExpireTime":"not-a-time"}}}`},
+		{name: "past expiry", body: `{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret","ExpireTime":"` + past + `"}}}`},
+		{name: "unsupported status", body: `{"Success":true,"Data":{"Status":"surprise"}}`},
+		{name: "malformed json", body: `{`},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server, client := testQwenPollRequest(t, func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(test.body))
+			})
+			defer server.Close()
+			manager, store := newQwenPollManager()
+
+			_, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+			if err == nil {
+				t.Fatal("pollDevice() succeeded, want error")
+			}
+			assertNoQwenSecret(t, "error", err.Error())
+			state, loadErr := store.Load(t.Context())
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if len(state.UsageConnections) != 0 {
+				t.Fatalf("invalid completion stored credentials: %+v", state.UsageConnections)
+			}
+		})
+	}
+}
+
+func TestQwenDevicePollStoreFailureDoesNotLeakToken(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+	server, client := testQwenPollRequest(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret","ExpireTime":"` + future + `"}}}`))
+	})
+	defer server.Close()
+	manager := NewManager(nil, nil)
+
+	if _, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second); err == nil {
+		t.Fatal("pollDevice() succeeded without a credential store")
+	} else {
+		assertNoQwenSecret(t, "error", err.Error())
+	}
+}
+
+func TestQwenDevicePollHTTPFailuresMapTerminalSignalsAndSanitizeTokens(t *testing.T) {
+	tests := []struct {
+		name         string
+		statusCode   int
+		body         string
+		wantStatus   QwenDevicePollStatus
+		wantInterval time.Duration
+		wantError    bool
+	}{
+		{name: "generic http failure", statusCode: http.StatusInternalServerError, body: `internal error`, wantError: true},
+		{name: "json slow down", statusCode: http.StatusTooManyRequests, body: `{"error":"slow_down"}`, wantStatus: QwenDevicePollSlowDown, wantInterval: 10 * time.Second},
+		{name: "pascal access denied", statusCode: http.StatusForbidden, body: `{"Success":false,"Data":{"Status":"access_denied"}}`, wantStatus: QwenDevicePollDenied},
+		{name: "plain expired token", statusCode: http.StatusBadRequest, body: `expired_token`, wantStatus: QwenDevicePollExpired},
+		{name: "json expired token", statusCode: http.StatusBadRequest, body: `{"error":"expired_token"}`, wantStatus: QwenDevicePollExpired},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			server, client := testQwenPollRequest(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(test.statusCode)
+				_, _ = w.Write([]byte(test.body))
+			})
+			defer server.Close()
+			manager, store := newQwenPollManager()
+
+			result, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+			if test.wantError {
+				if err == nil {
+					t.Fatal("pollDevice() succeeded, want error")
+				}
+				assertNoQwenSecret(t, "error", err.Error())
+			} else {
+				if err != nil {
+					t.Fatalf("pollDevice() error = %v", err)
+				}
+				if result.Status != test.wantStatus || result.PollInterval != test.wantInterval {
+					t.Fatalf("result = %+v, want status %q interval %v", result, test.wantStatus, test.wantInterval)
+				}
+				encoded, marshalErr := json.Marshal(result)
+				if marshalErr != nil {
+					t.Fatal(marshalErr)
+				}
+				assertNoQwenSecret(t, "poll result", string(encoded))
+			}
+			state, loadErr := store.Load(t.Context())
+			if loadErr != nil {
+				t.Fatal(loadErr)
+			}
+			if len(state.UsageConnections) != 0 {
+				t.Fatalf("failed poll stored credentials: %+v", state.UsageConnections)
+			}
+		})
+	}
+}
+
+func TestQwenDevicePollTransportFailureDoesNotLeakDeviceToken(t *testing.T) {
+	client := newQwenOAuthClient(&http.Client{Transport: qwenRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		return nil, errors.New("dial failed")
+	})})
+	manager, _ := newQwenPollManager()
+
+	_, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+	if err == nil {
+		t.Fatal("pollDevice() succeeded on transport failure")
+	}
+	assertNoQwenSecret(t, "error", err.Error())
+}
+
+func TestQwenDevicePollRequiresInputsBeforeRequest(t *testing.T) {
+	requests := 0
+	server, client := testQwenPollRequest(t, func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusOK)
+	})
+	defer server.Close()
+	manager, _ := newQwenPollManager()
+	valid := qwenPollAuthorization()
+	tests := []struct {
+		name     string
+		manager  *Manager
+		id       string
+		clientID string
+		auth     QwenDeviceAuthorization
+		interval time.Duration
+	}{
+		{name: "missing client id", manager: manager, id: "work", clientID: " ", auth: valid, interval: 5 * time.Second},
+		{name: "invalid connection id", manager: manager, id: " ", clientID: "client-id", auth: valid, interval: 5 * time.Second},
+		{name: "missing device token", manager: manager, id: "work", clientID: "client-id", auth: QwenDeviceAuthorization{CodeVerifier: "verifier-secret"}, interval: 5 * time.Second},
+		{name: "missing verifier", manager: manager, id: "work", clientID: "client-id", auth: QwenDeviceAuthorization{DeviceToken: "device-token-secret"}, interval: 5 * time.Second},
+		{name: "nonpositive interval", manager: manager, id: "work", clientID: "client-id", auth: valid, interval: 0},
+		{name: "missing manager", manager: nil, id: "work", clientID: "client-id", auth: valid, interval: 5 * time.Second},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := client.pollDevice(t.Context(), test.manager, config.ConnectionID(test.id), test.clientID, test.auth, test.interval); err == nil {
+				t.Fatal("pollDevice() succeeded, want error")
+			}
+		})
+	}
+	if requests != 0 {
+		t.Fatalf("pollDevice() issued %d requests for invalid inputs", requests)
+	}
+}
+
+func TestQwenUsageDeviceFlowExportedEntrypoints(t *testing.T) {
+	expiresAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
+	var pollQuery url.Values
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cli/device/code":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"Success": true,
+				"Data": map[string]any{
+					"Token":           "device-token-secret",
+					"VerificationUrl": "https://chat.qwen.ai/device?code=abc",
+					"ExpiresIn":       900,
+					"Interval":        5,
+				},
+			})
+		case "/cli/device/token":
+			pollQuery = r.URL.Query()
+			_, _ = w.Write([]byte(`{"Success":true,"Data":{"Status":"complete","Credentials":{"AccessToken":"usage-access-secret","ExpireTime":"` + expiresAt.Format(time.RFC3339) + `"}}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	target, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Transport: qwenRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		clone := r.Clone(r.Context())
+		clone.URL.Scheme = target.Scheme
+		clone.URL.Host = target.Host
+		return http.DefaultTransport.RoundTrip(clone)
+	})}
+
+	authorization, err := BeginQwenUsageDeviceFlow(t.Context(), client, "client-id")
+	if err != nil {
+		t.Fatalf("BeginQwenUsageDeviceFlow() error = %v", err)
+	}
+	if authorization.DeviceToken != "device-token-secret" || authorization.PollInterval != 5*time.Second {
+		t.Fatalf("authorization = %+v", authorization)
+	}
+	manager, _ := newQwenPollManager()
+	result, err := PollQwenUsageDeviceFlow(t.Context(), client, manager, config.ConnectionID("work"), "client-id", authorization, authorization.PollInterval)
+	if err != nil {
+		t.Fatalf("PollQwenUsageDeviceFlow() error = %v", err)
+	}
+	if result.Status != QwenDevicePollComplete {
+		t.Fatalf("result = %+v, want complete", result)
+	}
+	if pollQuery.Get("client_id") != "client-id" ||
+		pollQuery.Get("token") != authorization.DeviceToken ||
+		pollQuery.Get("code_verifier") != authorization.CodeVerifier {
+		t.Fatalf("poll query = %v", pollQuery)
+	}
+	credential, err := manager.UsageCredential(t.Context(), "work")
+	if err != nil {
+		t.Fatalf("UsageCredential() error = %v", err)
+	}
+	if credential.AccessToken != "usage-access-secret" || !credential.ExpiresAt.Equal(expiresAt) {
+		t.Fatalf("stored credential = %+v", credential)
 	}
 }
