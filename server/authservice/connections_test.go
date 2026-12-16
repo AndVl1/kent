@@ -465,3 +465,207 @@ endpoint = %q
 		t.Fatalf("provider rejection consumed another member: %v, %v", next, err)
 	}
 }
+
+func TestResolveDefinitionAuthPropagatesConnectionHeaders(t *testing.T) {
+	root := t.TempDir()
+	manager := auth.NewManager(auth.NewMemoryStore(auth.EmptyState()), nil)
+	for _, connectivity := range []struct {
+		id       config.ConnectionID
+		protocol config.ConnectionProtocol
+	}{
+		{"chatgpt", config.ConnectionChatGPT},
+		{"grok-cli", config.ConnectionGrokCLIProxy},
+		{"grok-oauth", config.ConnectionGrokOAuthAPI},
+	} {
+		if err := manager.SaveOAuth(t.Context(), connectivity.id, auth.OAuthMethod{
+			AccessToken: string(connectivity.id) + "-token",
+			AccountID:   "account-1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	environment := map[string]string{
+		"OPENCODE_API_KEY": "opencode-key",
+		"GROK_API_KEY":     "grok-key",
+		"DEEPSEEK_API_KEY": "deepseek-key",
+	}
+	resolver := NewConnectionResolver(root, manager, func(name string) (string, bool) {
+		value, present := environment[name]
+		return value, present
+	}, config.Loaders{})
+
+	for _, test := range []struct {
+		id         config.ConnectionID
+		definition config.ProviderConnection
+		header     string
+		mode       llm.OpenAIAuthMode
+	}{
+		{
+			id: "responses-api-key",
+			definition: config.ProviderConnection{
+				Protocol:            config.ConnectionResponses,
+				Endpoint:            textutil.Value("https://opencode.ai/inference/go/openai/v1"),
+				EnvironmentVariable: textutil.Value("OPENCODE_API_KEY"),
+			},
+			header: "Bearer opencode-key",
+		},
+		{
+			id: "responses-authless",
+			definition: config.ProviderConnection{
+				Protocol: config.ConnectionResponses,
+				Endpoint: textutil.Value("https://compatible.example/v1"),
+			},
+		},
+		{
+			id: "grok-api-key",
+			definition: config.ProviderConnection{
+				Protocol:            config.ConnectionGrokAPIKey,
+				EnvironmentVariable: textutil.Value("GROK_API_KEY"),
+			},
+			header: "Bearer grok-key",
+		},
+		{
+			id: "deepseek-api-key",
+			definition: config.ProviderConnection{
+				Protocol:            config.ConnectionDeepSeekAPIKey,
+				EnvironmentVariable: textutil.Value("DEEPSEEK_API_KEY"),
+			},
+			header: "Bearer deepseek-key",
+		},
+		{
+			id:         "chatgpt",
+			definition: config.ProviderConnection{Protocol: config.ConnectionChatGPT},
+			header:     "Bearer chatgpt-token",
+			mode:       llm.OpenAIAuthMode{IsOAuth: true, AccountID: "account-1"},
+		},
+		{
+			id:         "grok-cli",
+			definition: config.ProviderConnection{Protocol: config.ConnectionGrokCLIProxy},
+			header:     "Bearer grok-cli-token",
+			mode:       llm.OpenAIAuthMode{IsOAuth: true},
+		},
+		{
+			id:         "grok-oauth",
+			definition: config.ProviderConnection{Protocol: config.ConnectionGrokOAuthAPI},
+			header:     "Bearer grok-oauth-token",
+			mode:       llm.OpenAIAuthMode{IsOAuth: true},
+		},
+	} {
+		t.Run(string(test.id), func(t *testing.T) {
+			test.definition.Headers = map[string]string{
+				"x-opencode-session": "stable-session-id",
+				"X-Other-Header":     "other-value",
+			}
+			credential, err := resolver.ResolveDefinitionAuth(t.Context(), test.id, test.definition)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if credential == nil {
+				t.Fatal("resolved dispatch auth is nil")
+			}
+			if credential.Header != test.header || credential.Mode != test.mode {
+				t.Fatalf("credential = (%q, %+v), want (%q, %+v)", credential.Header, credential.Mode, test.header, test.mode)
+			}
+			if got := credential.Headers.Get("X-Opencode-Session"); got != "stable-session-id" {
+				t.Fatalf("X-Opencode-Session = %q", got)
+			}
+			if got := credential.Headers.Get("X-Other-Header"); got != "other-value" {
+				t.Fatalf("X-Other-Header = %q", got)
+			}
+			if len(credential.Headers) != 2 {
+				t.Fatalf("dispatch headers = %#v", credential.Headers)
+			}
+		})
+	}
+}
+
+func TestResolveDefinitionAuthWithoutHeadersPreservesResolution(t *testing.T) {
+	root := t.TempDir()
+	manager := auth.NewManager(auth.NewMemoryStore(auth.EmptyState()), nil)
+	if err := manager.SaveOAuth(t.Context(), "chatgpt", auth.OAuthMethod{AccessToken: "chatgpt-token", AccountID: "account-1"}); err != nil {
+		t.Fatal(err)
+	}
+	resolver := NewConnectionResolver(root, manager, func(name string) (string, bool) {
+		values := map[string]string{"OPENCODE_API_KEY": "opencode-key"}
+		value, present := values[name]
+		return value, present
+	}, config.Loaders{})
+
+	for _, test := range []struct {
+		id         config.ConnectionID
+		definition config.ProviderConnection
+		header     string
+	}{
+		{
+			id: "responses-api-key",
+			definition: config.ProviderConnection{
+				Protocol:            config.ConnectionResponses,
+				Endpoint:            textutil.Value("https://opencode.ai/inference/go/openai/v1"),
+				EnvironmentVariable: textutil.Value("OPENCODE_API_KEY"),
+			},
+			header: "Bearer opencode-key",
+		},
+		{
+			id: "responses-authless",
+			definition: config.ProviderConnection{
+				Protocol: config.ConnectionResponses,
+				Endpoint: textutil.Value("https://compatible.example/v1"),
+			},
+		},
+		{
+			id:         "chatgpt",
+			definition: config.ProviderConnection{Protocol: config.ConnectionChatGPT},
+			header:     "Bearer chatgpt-token",
+		},
+	} {
+		t.Run(string(test.id), func(t *testing.T) {
+			credential, err := resolver.ResolveDefinitionAuth(t.Context(), test.id, test.definition)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.id == "responses-authless" {
+				if credential != nil {
+					t.Fatalf("auth-less credential = %+v, want nil", credential)
+				}
+				return
+			}
+			if credential == nil || credential.Header != test.header || credential.Headers != nil {
+				t.Fatalf("credential = %+v, want header %q and nil custom headers", credential, test.header)
+			}
+		})
+	}
+}
+
+func TestResolveDefinitionAuthDoesNotExposeHeaderValuesInErrors(t *testing.T) {
+	const secret = "do-not-leak-header-value"
+	root := t.TempDir()
+	resolver := NewConnectionResolver(root, nil, func(string) (string, bool) { return "", false }, config.Loaders{})
+
+	_, err := resolver.ResolveDefinitionAuth(t.Context(), "opencode-go", config.ProviderConnection{
+		Protocol:            config.ConnectionResponses,
+		Endpoint:            textutil.Value("https://opencode.ai/inference/go/openai/v1"),
+		EnvironmentVariable: textutil.Value("OPENCODE_API_KEY"),
+		Headers:             map[string]string{"x-opencode-session": secret},
+	})
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("missing environment error = %v, must not expose header value", err)
+	}
+
+	_, err = resolver.ResolveDefinitionAuth(t.Context(), "opencode-go", config.ProviderConnection{
+		Protocol:            config.ConnectionResponses,
+		Endpoint:            textutil.Value("https://opencode.ai/inference/go/openai/v1"),
+		EnvironmentVariable: textutil.Value("OPENCODE_API_KEY"),
+		Headers:             map[string]string{"Authorization": "Bearer " + secret},
+	})
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("reserved header error = %v, must not expose header value", err)
+	}
+
+	_, err = resolver.ResolveDefinitionAuth(t.Context(), "opencode-go", config.ProviderConnection{
+		Protocol: config.ConnectionChatGPT,
+		Headers:  map[string]string{"x-opencode-session": secret},
+	})
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("unconfigured auth manager error = %v, must not expose header value", err)
+	}
+}
