@@ -1,17 +1,30 @@
 package llm
 
 import (
+	"bytes"
 	"context"
 	"core/internal/testharness/httpclient"
 	"core/shared/config"
 	"core/shared/textutil"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
+
+type customHeaderAuth struct {
+	header  string
+	headers http.Header
+	mode    OpenAIAuthMode
+}
+
+func (a customHeaderAuth) ResolveDispatchAuth(context.Context) (*DispatchAuth, error) {
+	return &DispatchAuth{Header: a.header, Headers: a.headers, Mode: a.mode}, nil
+}
 
 type countingAuth struct {
 	calls atomic.Int32
@@ -300,5 +313,197 @@ func TestOAuthDispatchRejectsMissingCodexContextBeforeProviderHTTP(t *testing.T)
 				t.Fatalf("network calls = %d, want 0", got)
 			}
 		})
+	}
+}
+
+func serveCapturedGenerateHeaders(t *testing.T) (*httptest.Server, <-chan http.Header) {
+	t.Helper()
+	captured := make(chan http.Header, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured <- r.Header.Clone()
+		if err := json.NewDecoder(r.Body).Decode(&map[string]any{}); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeCompletedResponseSSE(w)
+	}))
+	t.Cleanup(server.Close)
+	return server, captured
+}
+
+func TestGenerateMergesConnectionCustomHeadersWithDeterministicPrecedence(t *testing.T) {
+	server, captured := serveCapturedGenerateHeaders(t)
+	auth := customHeaderAuth{
+		header: "Bearer token",
+		headers: http.Header{
+			"x-opencode-session": {"opencode-session-constant"},
+			"Authorization":      {"Bearer custom-attempt"},
+			"originator":         {"custom-originator"},
+			"session-id":         {"custom-session"},
+			"User-Agent":         {"custom-agent"},
+		},
+	}
+	transport := newTestHTTPTransport(t, auth, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value(server.URL)}))
+	transport.Client = server.Client()
+	transport.ProviderIdentifier = "acme_agent"
+
+	if _, err := transport.Generate(context.Background(), ResponsesRequest{
+		Model: "gpt-6-sol", ReasoningEffort: "high", ToolChoiceMode: ToolChoiceModeAutomatic, SessionID: textutil.Value("session-1"),
+		Items: PrepareResponsesInputItems([]ResponseItem{{Type: ResponseItemTypeMessage, Role: textutil.Value(RoleUser), Content: textutil.Value("hello")}}),
+	}, StreamCallbacks{}); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	headers := <-captured
+	if got := headers.Get("x-opencode-session"); got != "opencode-session-constant" {
+		t.Fatalf("x-opencode-session = %q, want configured custom header", got)
+	}
+	if got := headers.Get("Authorization"); got != "Bearer token" {
+		t.Fatalf("Authorization = %q, want auth-layer credential", got)
+	}
+	if got := headers.Get("originator"); got != "acme_agent" {
+		t.Fatalf("originator = %q, want provider policy override", got)
+	}
+	if got := headers.Get("session-id"); got != "session-1" {
+		t.Fatalf("session-id = %q, want provider policy session header", got)
+	}
+	if got, want := headers.Get("User-Agent"), "acme_agent/"+config.Version; got != want {
+		t.Fatalf("User-Agent = %q, want %q", got, want)
+	}
+}
+
+func TestGenerateSendsCustomHeadersWithoutAuthorizationForAuthlessDispatch(t *testing.T) {
+	server, captured := serveCapturedGenerateHeaders(t)
+	auth := customHeaderAuth{headers: http.Header{"x-opencode-session": {"opencode-session-constant"}}}
+	transport := newTestHTTPTransport(t, auth, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value(server.URL)}))
+	transport.Client = server.Client()
+
+	if _, err := transport.Generate(context.Background(), ResponsesRequest{
+		Model: "gpt-6-sol", ReasoningEffort: "high", ToolChoiceMode: ToolChoiceModeAutomatic, SessionID: textutil.Value("session-1"),
+		Items: PrepareResponsesInputItems([]ResponseItem{{Type: ResponseItemTypeMessage, Role: textutil.Value(RoleUser), Content: textutil.Value("hello")}}),
+	}, StreamCallbacks{}); err != nil {
+		t.Fatalf("generate: %v", err)
+	}
+	headers := <-captured
+	if got := headers.Get("x-opencode-session"); got != "opencode-session-constant" {
+		t.Fatalf("x-opencode-session = %q, want configured custom header", got)
+	}
+	if values := headers.Values("Authorization"); len(values) != 0 {
+		t.Fatalf("Authorization = %q, want absent for auth-less dispatch", values)
+	}
+}
+
+func TestGenerateRejectsDispatchWithoutCredentialOrHeaders(t *testing.T) {
+	networkCalls := atomic.Int32{}
+	transport := newTestHTTPTransport(t, customHeaderAuth{}, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value("https://compatible.example/v1")}))
+	transport.Client = &http.Client{Transport: httpclient.RoundTripFunc(func(*http.Request) (*http.Response, error) {
+		networkCalls.Add(1)
+		return nil, errors.New("unexpected network request")
+	})}
+
+	_, err := transport.Generate(context.Background(), ResponsesRequest{
+		Model: "gpt-6-sol", ReasoningEffort: "high", ToolChoiceMode: ToolChoiceModeAutomatic, SessionID: textutil.Value("session-1"),
+		Items: PrepareResponsesInputItems([]ResponseItem{{Type: ResponseItemTypeMessage, Role: textutil.Value(RoleUser), Content: textutil.Value("hello")}}),
+	}, StreamCallbacks{})
+	if !IsAuthenticationError(err) {
+		t.Fatalf("error = %v, want authentication error", err)
+	}
+	if got := networkCalls.Load(); got != 0 {
+		t.Fatalf("network calls = %d, want 0", got)
+	}
+}
+
+func TestSequentialSessionRequestsKeepStableCustomSessionHeader(t *testing.T) {
+	server, captured := serveCapturedGenerateHeaders(t)
+	auth := customHeaderAuth{
+		header:  "Bearer token",
+		headers: http.Header{"x-opencode-session": {"opencode-session-constant"}},
+	}
+	transport := newTestHTTPTransport(t, auth, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value(server.URL)}))
+	transport.Client = server.Client()
+
+	request := ResponsesRequest{
+		Model: "gpt-6-sol", ReasoningEffort: "high", ToolChoiceMode: ToolChoiceModeAutomatic, SessionID: textutil.Value("session-1"),
+		Items: PrepareResponsesInputItems([]ResponseItem{{Type: ResponseItemTypeMessage, Role: textutil.Value(RoleUser), Content: textutil.Value("hello")}}),
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err := transport.Generate(context.Background(), request, StreamCallbacks{}); err != nil {
+			t.Fatalf("generate %d: %v", attempt, err)
+		}
+	}
+	first, second := <-captured, <-captured
+	if first.Get("x-opencode-session") != "opencode-session-constant" || second.Get("x-opencode-session") != "opencode-session-constant" {
+		t.Fatalf("session header values = %q, %q; want stable configured value", first.Get("x-opencode-session"), second.Get("x-opencode-session"))
+	}
+}
+
+func TestCompactRetainsConnectionCustomHeaders(t *testing.T) {
+	captured := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		captured <- r.Header.Clone()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"compaction\",\"id\":\"cmp_1\",\"encrypted_content\":\"enc_1\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15},\"output\":[{\"type\":\"compaction\",\"id\":\"cmp_1\",\"encrypted_content\":\"enc_1\"}]}}\n\n"))
+	}))
+	t.Cleanup(server.Close)
+
+	auth := customHeaderAuth{
+		header:  "Bearer token",
+		headers: http.Header{"x-opencode-session": {"opencode-session-constant"}},
+	}
+	transport := newTestHTTPTransport(t, auth, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value(defaultOpenAIBaseURL)}))
+	transport.Client = newRewritingHTTPClient(t, server)
+
+	if _, err := transport.Compact(context.Background(), ResponsesRequest{
+		Model: "gpt-6-sol", ReasoningEffort: "high", ToolChoiceMode: ToolChoiceModeAutomatic, SessionID: textutil.Value("session-1"),
+		Items: PrepareResponsesInputItems([]ResponseItem{{Type: ResponseItemTypeMessage, Role: textutil.Value(RoleUser), Content: textutil.Value("hello")}}),
+	}); err != nil {
+		t.Fatalf("compact: %v", err)
+	}
+	headers := <-captured
+	if got := headers.Get("x-opencode-session"); got != "opencode-session-constant" {
+		t.Fatalf("compact x-opencode-session = %q, want configured custom header", got)
+	}
+	if got := headers.Get("Authorization"); got != "Bearer token" {
+		t.Fatalf("compact Authorization = %q, want auth-layer credential", got)
+	}
+	if got, want := headers.Get("User-Agent"), transport.providerUserAgent(); got != want {
+		t.Fatalf("compact User-Agent = %q, want %q", got, want)
+	}
+}
+
+func TestProviderErrorAndDebugLogsDoNotExposeCustomHeaderValues(t *testing.T) {
+	const secret = "opencode-session-secret-value"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":{"message":"bad request","code":"invalid_request"}}`, http.StatusBadRequest)
+	}))
+	t.Cleanup(server.Close)
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	auth := customHeaderAuth{
+		header:  "Bearer token",
+		headers: http.Header{"x-opencode-session": {secret}},
+	}
+	transport := newTestHTTPTransport(t, auth, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value(server.URL)}))
+	transport.Client = server.Client()
+	transport.Debug = true
+
+	_, err := transport.Generate(context.Background(), ResponsesRequest{
+		Model: "gpt-6-sol", ReasoningEffort: "high", ToolChoiceMode: ToolChoiceModeAutomatic, SessionID: textutil.Value("session-1"),
+		Items: PrepareResponsesInputItems([]ResponseItem{{Type: ResponseItemTypeMessage, Role: textutil.Value(RoleUser), Content: textutil.Value("hello")}}),
+	}, StreamCallbacks{})
+	if err == nil {
+		t.Fatal("generate unexpectedly succeeded")
+	}
+	if strings.Contains(err.Error(), secret) {
+		t.Fatalf("error %q leaked custom header value", err.Error())
+	}
+	if logs.Len() == 0 {
+		t.Fatal("expected debug logs from failed attempt")
+	}
+	if strings.Contains(logs.String(), secret) {
+		t.Fatalf("debug logs leaked custom header value")
 	}
 }

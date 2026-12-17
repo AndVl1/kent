@@ -754,7 +754,7 @@ func openaiTestOptionalString(value string) *string {
 func TestResolveAuth_RejectsMissingCredentialsAtExplicitEndpoint(t *testing.T) {
 	transport := newTestHTTPTransport(t, missingAuth{}, testConnectionRegistration(t, config.ProviderConnection{Protocol: config.ConnectionResponses, Endpoint: textutil.Value("http://127.0.0.1:8080/v1")}))
 
-	_, _, err := transport.resolveAuth(context.Background())
+	_, _, _, err := transport.resolveAuth(context.Background())
 	if !errors.Is(err, auth.ErrAuthNotConfigured) {
 		t.Fatalf("missing credentials must fail: %v", err)
 	}

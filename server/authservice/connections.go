@@ -3,6 +3,7 @@ package authservice
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 
@@ -128,17 +129,21 @@ func (r *ConnectionResolver) ResolveDefinitionAuth(ctx context.Context, id confi
 	if err := definition.Validate(); err != nil {
 		return nil, err
 	}
+	headers := dispatchAuthHeaders(definition)
 	switch definition.Protocol {
 	case config.ConnectionResponses, config.ConnectionGrokAPIKey, config.ConnectionDeepSeekAPIKey:
 		if definition.EnvironmentVariable == nil {
-			return nil, nil
+			if len(headers) == 0 {
+				return nil, nil
+			}
+			return &llm.DispatchAuth{Headers: headers}, nil
 		}
 		name := *definition.EnvironmentVariable
 		value, err := r.apiKey(id, name)
 		if err != nil {
 			return nil, err
 		}
-		return &llm.DispatchAuth{Header: "Bearer " + value}, nil
+		return &llm.DispatchAuth{Header: "Bearer " + value, Headers: headers}, nil
 	case config.ConnectionChatGPT, config.ConnectionGrokCLIProxy, config.ConnectionGrokOAuthAPI:
 		if r.manager == nil {
 			return nil, fmt.Errorf("connection %s: %w", id, auth.ErrAuthNotConfigured)
@@ -152,10 +157,22 @@ func (r *ConnectionResolver) ResolveDefinitionAuth(ctx context.Context, id confi
 			mode.AccountID = credential.AccountID
 		}
 		return &llm.DispatchAuth{
-			Header: "Bearer " + credential.AccessToken,
-			Mode:   mode,
+			Header:  "Bearer " + credential.AccessToken,
+			Mode:    mode,
+			Headers: headers,
 		}, nil
 	default:
 		return nil, fmt.Errorf("connection %s has unsupported protocol %q", id, definition.Protocol)
 	}
+}
+
+func dispatchAuthHeaders(definition config.ProviderConnection) http.Header {
+	if len(definition.Headers) == 0 {
+		return nil
+	}
+	headers := make(http.Header, len(definition.Headers))
+	for name, value := range definition.Headers {
+		headers.Set(name, value)
+	}
+	return headers
 }

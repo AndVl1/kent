@@ -29,10 +29,22 @@ func transcribe(ctx context.Context, invocation Invocation, credential *llm.Disp
 		_ = writer.Close()
 		return "", err
 	}
+	if credential != nil {
+		for name, values := range credential.Headers {
+			canonical := http.CanonicalHeaderKey(name)
+			for _, value := range values {
+				request.Header.Add(canonical, value)
+			}
+		}
+	}
 	request.Header.Set("Content-Type", multipartWriter.FormDataContentType())
 	request.Header.Set("User-Agent", llm.ProviderUserAgent(config.Command))
 	if credential != nil {
-		request.Header.Set("Authorization", credential.Header)
+		if credential.Header != "" {
+			request.Header.Set("Authorization", credential.Header)
+		} else {
+			request.Header.Del("Authorization")
+		}
 		if credential.Mode.AccountID != "" {
 			request.Header.Set("ChatGPT-Account-Id", credential.Mode.AccountID)
 		}
