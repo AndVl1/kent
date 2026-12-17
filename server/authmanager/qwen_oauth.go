@@ -178,19 +178,23 @@ func (c qwenOAuthClient) startDevice(ctx context.Context, clientID string) (Qwen
 	}, nil
 }
 
+// QwenUsageCredentialCommit persists a completed device-flow credential.
+// The caller owns serialization against replacement of the pending sign-in.
+type QwenUsageCredentialCommit func(ctx context.Context, connectionID config.ConnectionID, credential UsageCredential) error
+
 // PollQwenUsageDeviceFlow performs one device-token poll for a connection.
-// A complete poll stores the usage credential under the connection ID and
-// reports only the outcome to the caller.
+// A complete poll hands the usage credential to commit and reports only the
+// outcome to the caller.
 func PollQwenUsageDeviceFlow(
 	ctx context.Context,
 	client *http.Client,
-	manager *Manager,
 	connectionID config.ConnectionID,
 	clientID string,
 	authorization QwenDeviceAuthorization,
 	interval time.Duration,
+	commit QwenUsageCredentialCommit,
 ) (QwenDevicePollResult, error) {
-	return newQwenOAuthClient(client).pollDevice(ctx, manager, connectionID, clientID, authorization, interval)
+	return newQwenOAuthClient(client).pollDevice(ctx, connectionID, clientID, authorization, interval, commit)
 }
 
 type qwenDevicePollCredentials struct {
@@ -319,11 +323,11 @@ func qwenDeviceHTTPFailureOutcome(body []byte, interval time.Duration) (QwenDevi
 
 func (c qwenOAuthClient) pollDevice(
 	ctx context.Context,
-	manager *Manager,
 	connectionID config.ConnectionID,
 	clientID string,
 	authorization QwenDeviceAuthorization,
 	interval time.Duration,
+	commit QwenUsageCredentialCommit,
 ) (QwenDevicePollResult, error) {
 	if strings.TrimSpace(clientID) == "" {
 		return QwenDevicePollResult{}, errors.New("Qwen device token poll requires a client ID")
@@ -340,8 +344,8 @@ func (c qwenOAuthClient) pollDevice(
 	if interval <= 0 {
 		return QwenDevicePollResult{}, errors.New("Qwen device token poll requires a positive interval")
 	}
-	if manager == nil {
-		return QwenDevicePollResult{}, errors.New("Qwen usage credential store is required")
+	if commit == nil {
+		return QwenDevicePollResult{}, errors.New("Qwen usage credential commit is required")
 	}
 
 	endpoint, err := url.Parse(strings.TrimSuffix(c.authBaseURL, "/") + qwenDeviceTokenPath)
@@ -413,7 +417,7 @@ func (c qwenOAuthClient) pollDevice(
 		return QwenDevicePollResult{}, errors.New("Qwen device credential expiry must be in the future")
 	}
 	credential := UsageCredential{AccessToken: accessToken, ExpiresAt: expiresAt.UTC()}
-	if err := manager.SaveUsageCredential(ctx, connectionID, credential); err != nil {
+	if err := commit(ctx, connectionID, credential); err != nil {
 		return QwenDevicePollResult{}, fmt.Errorf("store Qwen usage credential: %w", err)
 	}
 	return QwenDevicePollResult{Status: QwenDevicePollComplete}, nil

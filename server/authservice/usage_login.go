@@ -42,7 +42,7 @@ func (s *BootstrapService) qwenUsageConnection(id config.ConnectionID) (config.P
 	if _, err := config.ParseConnectionID(string(id)); err != nil {
 		return config.ProviderConnection{}, err
 	}
-	app, err := config.LoadGlobal(config.LoadOptions{ConfigRoot: s.connections.root})
+	app, err := s.connections.loadGlobal(config.LoadOptions{ConfigRoot: s.connections.root})
 	if err != nil {
 		return config.ProviderConnection{}, err
 	}
@@ -144,9 +144,23 @@ func (s *BootstrapService) PollUsageLogin(_ context.Context, req *authpb.PollUsa
 		entry.state = authpb.UsageLoginState_USAGE_LOGIN_STATE_EXPIRED
 		return &authpb.UsageLoginStatus{State: entry.state}, nil
 	}
+	commit := func(ctx context.Context, target config.ConnectionID, credential auth.UsageCredential) error {
+		// Replacement and credential commit share usageMu, so a poll that was
+		// replaced while its HTTP request was in flight discards its credential
+		// instead of overwriting a newer sign-in.
+		s.usageMu.Lock()
+		defer s.usageMu.Unlock()
+		if s.usageLogins[target] != entry {
+			return nil
+		}
+		if s.connections.manager == nil {
+			return errors.New("Qwen usage credential store is required")
+		}
+		return s.connections.manager.SaveUsageCredential(ctx, target, credential)
+	}
 	result, err := auth.PollQwenUsageDeviceFlow(
-		s.ctx, s.oauthOptions.HTTPClient, s.connections.manager,
-		connectionID, entry.clientID, entry.authorization, entry.pollInterval,
+		s.ctx, s.oauthOptions.HTTPClient,
+		connectionID, entry.clientID, entry.authorization, entry.pollInterval, commit,
 	)
 	if err != nil {
 		return nil, err

@@ -589,6 +589,104 @@ func TestUsageLoginStartFailureDoesNotLeakDeviceToken(t *testing.T) {
 	}
 }
 
+func TestUsageLoginValidatesConnectionThroughInjectedConfigLoader(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cli/device/code" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(qwenDeviceCodeBody()))
+	}))
+	t.Cleanup(server.Close)
+	target, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	configRoot := t.TempDir()
+	if err := os.WriteFile(filepath.Join(configRoot, "config.toml"), []byte(qwenUsageLoginConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app, err := config.LoadGlobal(config.LoadOptions{ConfigRoot: configRoot})
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := auth.NewManager(auth.NewMemoryStore(auth.EmptyState()), nil)
+	resolver := NewConnectionResolver(t.TempDir(), manager, func(string) (string, bool) {
+		return "inference-key", true
+	}, config.Loaders{Global: func(config.LoadOptions) (config.App, error) {
+		return app, nil
+	}})
+	service := NewBootstrapService(t.Context(), resolver, auth.OpenAIOAuthOptions{
+		HTTPClient: &http.Client{Transport: httpclient.NewURLRewriteTransport(target, server.Client().Transport, "")},
+	})
+	instructions, err := service.StartUsageLogin(t.Context(), &authpb.StartUsageLoginRequest{ConnectionId: "qwen"})
+	if err != nil {
+		t.Fatalf("start through injected config loader failed: %v", err)
+	}
+	if instructions.ConnectionId != "qwen" || instructions.LoginId == "" {
+		t.Fatalf("instructions = %+v", instructions)
+	}
+}
+
+func TestUsageLoginStalePollDoesNotPersistCredential(t *testing.T) {
+	tokenStarted := make(chan struct{})
+	releaseToken := make(chan struct{})
+	var tokenCalls atomic.Int32
+	service, manager := newUsageLoginFixture(t, qwenUsageLoginConfig, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/cli/device/code":
+			_, _ = w.Write([]byte(qwenDeviceCodeBody()))
+		case "/cli/device/token":
+			if tokenCalls.Add(1) == 1 {
+				close(tokenStarted)
+				<-releaseToken
+			}
+			_, _ = w.Write([]byte(qwenCompleteBody(time.Now().UTC().Add(time.Hour))))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+	first, err := service.StartUsageLogin(t.Context(), &authpb.StartUsageLoginRequest{ConnectionId: "qwen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pollDone := make(chan error, 1)
+	go func() {
+		_, err := service.PollUsageLogin(t.Context(), &authpb.PollUsageLoginRequest{
+			ConnectionId: "qwen", LoginId: first.LoginId,
+		})
+		pollDone <- err
+	}()
+	<-tokenStarted
+	replacement, err := service.StartUsageLogin(t.Context(), &authpb.StartUsageLoginRequest{ConnectionId: "qwen"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	close(releaseToken)
+	if err := <-pollDone; err == nil {
+		t.Fatal("stale poll reported success after replacement")
+	}
+	if _, err := manager.UsageCredential(t.Context(), "qwen"); !errors.Is(err, auth.ErrUsageSignInRequired) {
+		t.Fatalf("stale poll persisted a credential: %v", err)
+	}
+	status, err := service.PollUsageLogin(t.Context(), &authpb.PollUsageLoginRequest{
+		ConnectionId: "qwen", LoginId: replacement.LoginId,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.State != authpb.UsageLoginState_USAGE_LOGIN_STATE_COMPLETE {
+		t.Fatalf("replacement poll state = %s", status.State)
+	}
+	credential, err := manager.UsageCredential(t.Context(), "qwen")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credential.AccessToken != usageLoginAccessToken {
+		t.Fatalf("stored credential = %+v", credential)
+	}
+}
+
 func TestUsageLoginPollUnknownLoginRejectsWithoutHTTP(t *testing.T) {
 	var requests atomic.Int32
 	service, _ := newUsageLoginFixture(t, qwenUsageLoginConfig, func(w http.ResponseWriter, r *http.Request) {

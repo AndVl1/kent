@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -14,6 +15,12 @@ import (
 
 	"core/shared/config"
 )
+
+func qwenCredentialCommit(manager *Manager) QwenUsageCredentialCommit {
+	return func(ctx context.Context, connectionID config.ConnectionID, credential UsageCredential) error {
+		return manager.SaveUsageCredential(ctx, connectionID, credential)
+	}
+}
 
 func qwenTestClient(server *httptest.Server) qwenOAuthClient {
 	client := newQwenOAuthClient(server.Client())
@@ -274,7 +281,7 @@ func TestQwenDevicePollStatusesAndSlowDownInterval(t *testing.T) {
 			defer server.Close()
 			manager, store := newQwenPollManager()
 
-			result, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+			result, err := client.pollDevice(t.Context(), "work", "client-id", qwenPollAuthorization(), 5*time.Second, qwenCredentialCommit(manager))
 			if err != nil {
 				t.Fatalf("pollDevice() error = %v", err)
 			}
@@ -328,7 +335,7 @@ func TestQwenDevicePollCompleteStoresCredentialWithoutReturningToken(t *testing.
 			defer server.Close()
 			manager, _ := newQwenPollManager()
 
-			result, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+			result, err := client.pollDevice(t.Context(), "work", "client-id", qwenPollAuthorization(), 5*time.Second, qwenCredentialCommit(manager))
 			if err != nil {
 				t.Fatalf("pollDevice() error = %v", err)
 			}
@@ -378,7 +385,7 @@ func TestQwenDevicePollCompleteRejectsInvalidCredentialsWithoutLeakingToken(t *t
 			defer server.Close()
 			manager, store := newQwenPollManager()
 
-			_, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+			_, err := client.pollDevice(t.Context(), "work", "client-id", qwenPollAuthorization(), 5*time.Second, qwenCredentialCommit(manager))
 			if err == nil {
 				t.Fatal("pollDevice() succeeded, want error")
 			}
@@ -402,7 +409,7 @@ func TestQwenDevicePollStoreFailureDoesNotLeakToken(t *testing.T) {
 	defer server.Close()
 	manager := NewManager(nil, nil)
 
-	if _, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second); err == nil {
+	if _, err := client.pollDevice(t.Context(), "work", "client-id", qwenPollAuthorization(), 5*time.Second, qwenCredentialCommit(manager)); err == nil {
 		t.Fatal("pollDevice() succeeded without a credential store")
 	} else {
 		assertNoQwenSecret(t, "error", err.Error())
@@ -435,7 +442,7 @@ func TestQwenDevicePollHTTPFailuresMapTerminalSignalsAndSanitizeTokens(t *testin
 			defer server.Close()
 			manager, store := newQwenPollManager()
 
-			result, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+			result, err := client.pollDevice(t.Context(), "work", "client-id", qwenPollAuthorization(), 5*time.Second, qwenCredentialCommit(manager))
 			if test.wantError {
 				if err == nil {
 					t.Fatal("pollDevice() succeeded, want error")
@@ -471,7 +478,7 @@ func TestQwenDevicePollTransportFailureDoesNotLeakDeviceToken(t *testing.T) {
 	})})
 	manager, _ := newQwenPollManager()
 
-	_, err := client.pollDevice(t.Context(), manager, "work", "client-id", qwenPollAuthorization(), 5*time.Second)
+	_, err := client.pollDevice(t.Context(), "work", "client-id", qwenPollAuthorization(), 5*time.Second, qwenCredentialCommit(manager))
 	if err == nil {
 		t.Fatal("pollDevice() succeeded on transport failure")
 	}
@@ -489,22 +496,22 @@ func TestQwenDevicePollRequiresInputsBeforeRequest(t *testing.T) {
 	valid := qwenPollAuthorization()
 	tests := []struct {
 		name     string
-		manager  *Manager
+		commit   QwenUsageCredentialCommit
 		id       string
 		clientID string
 		auth     QwenDeviceAuthorization
 		interval time.Duration
 	}{
-		{name: "missing client id", manager: manager, id: "work", clientID: " ", auth: valid, interval: 5 * time.Second},
-		{name: "invalid connection id", manager: manager, id: " ", clientID: "client-id", auth: valid, interval: 5 * time.Second},
-		{name: "missing device token", manager: manager, id: "work", clientID: "client-id", auth: QwenDeviceAuthorization{CodeVerifier: "verifier-secret"}, interval: 5 * time.Second},
-		{name: "missing verifier", manager: manager, id: "work", clientID: "client-id", auth: QwenDeviceAuthorization{DeviceToken: "device-token-secret"}, interval: 5 * time.Second},
-		{name: "nonpositive interval", manager: manager, id: "work", clientID: "client-id", auth: valid, interval: 0},
-		{name: "missing manager", manager: nil, id: "work", clientID: "client-id", auth: valid, interval: 5 * time.Second},
+		{name: "missing client id", commit: qwenCredentialCommit(manager), id: "work", clientID: " ", auth: valid, interval: 5 * time.Second},
+		{name: "invalid connection id", commit: qwenCredentialCommit(manager), id: " ", clientID: "client-id", auth: valid, interval: 5 * time.Second},
+		{name: "missing device token", commit: qwenCredentialCommit(manager), id: "work", clientID: "client-id", auth: QwenDeviceAuthorization{CodeVerifier: "verifier-secret"}, interval: 5 * time.Second},
+		{name: "missing verifier", commit: qwenCredentialCommit(manager), id: "work", clientID: "client-id", auth: QwenDeviceAuthorization{DeviceToken: "device-token-secret"}, interval: 5 * time.Second},
+		{name: "nonpositive interval", commit: qwenCredentialCommit(manager), id: "work", clientID: "client-id", auth: valid, interval: 0},
+		{name: "missing commit", commit: nil, id: "work", clientID: "client-id", auth: valid, interval: 5 * time.Second},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := client.pollDevice(t.Context(), test.manager, config.ConnectionID(test.id), test.clientID, test.auth, test.interval); err == nil {
+			if _, err := client.pollDevice(t.Context(), config.ConnectionID(test.id), test.clientID, test.auth, test.interval, test.commit); err == nil {
 				t.Fatal("pollDevice() succeeded, want error")
 			}
 		})
@@ -556,7 +563,7 @@ func TestQwenUsageDeviceFlowExportedEntrypoints(t *testing.T) {
 		t.Fatalf("authorization = %+v", authorization)
 	}
 	manager, _ := newQwenPollManager()
-	result, err := PollQwenUsageDeviceFlow(t.Context(), client, manager, config.ConnectionID("work"), "client-id", authorization, authorization.PollInterval)
+	result, err := PollQwenUsageDeviceFlow(t.Context(), client, config.ConnectionID("work"), "client-id", authorization, authorization.PollInterval, qwenCredentialCommit(manager))
 	if err != nil {
 		t.Fatalf("PollQwenUsageDeviceFlow() error = %v", err)
 	}
