@@ -10,6 +10,17 @@ test("ordinary windows show remaining allowance", () => {
   });
 });
 
+test("opencode-go and qwen-cloud windows show remaining allowance", () => {
+  for (const source of ["opencode-go", "qwen-cloud"] as const) {
+    expect(presentUsageWindow({ usedPercent: 25, contributions: null }, source)).toEqual({
+      percent: 75,
+      kind: "remaining",
+      segments: [{ id: "remaining", percent: 75 }],
+      contributions: null,
+    });
+  }
+});
+
 test("Grok uses supplied complete consistent contributions, preserving zero versus absence", () => {
   expect(
     presentUsageWindow({ usedPercent: 30, contributions: { build: 0, chat: 30 } }, "grok"),

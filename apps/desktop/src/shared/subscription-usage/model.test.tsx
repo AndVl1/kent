@@ -1,14 +1,22 @@
 import { expect, test, vi } from "bun:test";
 import { RegistryProvider, useAtomValue, useAtomSet } from "@effect/atom-react";
 import { QueryClient } from "@tanstack/react-query";
-import { act, renderHook, waitFor } from "@testing-library/react";
-import type { ReactNode } from "react";
-import { createTestServices } from "@/test-support/app-services";
+import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { useEffect, type ReactNode } from "react";
+import { appI18n, createTestServices, TestAppProviders } from "@/test-support/app-services";
 import { deferred } from "@/test-support/chat-runtime";
-import type { SubscriptionUsage, SubscriptionConnection } from "@/api";
+import {
+  SubscriptionReadError,
+  type SubscriptionUsage,
+  type SubscriptionConnection,
+  type UsageLoginStatus,
+} from "@/api";
 import { createSubscriptionUsageModel } from "./model";
+import { UsageContent } from "./UsageContent";
+import { useSubscriptionUsageModel } from "./useSubscriptionUsageModel";
 
 const usage: SubscriptionUsage = { plan: "Pro", source: "chatgpt", windows: [] };
+
 function setup(connections: readonly SubscriptionConnection[] | Error = [{ id: "one", supported: true }]) {
   const { api } = createTestServices([]);
   const client = new QueryClient();
@@ -19,20 +27,23 @@ function setup(connections: readonly SubscriptionConnection[] | Error = [{ id: "
   const catalog = vi.spyOn(api, "getSubscriptionConnections");
   if (connections instanceof Error) catalog.mockRejectedValue(connections);
   else catalog.mockResolvedValue(connections);
-  const chrome = createSubscriptionUsageModel({ api, client, sessionID: null });
-  const chat = createSubscriptionUsageModel({ api, client, sessionID: "session" });
+  const openExternalLink = vi.fn();
+  const chrome = createSubscriptionUsageModel({ api, client, sessionID: null, openExternalLink });
+  const chat = createSubscriptionUsageModel({ api, client, sessionID: "session", openExternalLink });
   const view = renderHook(
     () => ({
       chrome: useAtomValue(chrome.state),
       chat: useAtomValue(chat.state),
+      chromeLogin: useAtomValue(chrome.login),
       openChrome: useAtomSet(chrome.open),
       openChat: useAtomSet(chat.open),
       retryChrome: useAtomSet(chrome.retry),
       retryChat: useAtomSet(chat.retry),
+      signInChrome: useAtomSet(chrome.signIn),
     }),
     { wrapper: ({ children }: { children: ReactNode }) => <RegistryProvider>{children}</RegistryProvider> },
   );
-  return { ...view, api, client, read, catalog, binding };
+  return { ...view, api, client, read, catalog, binding, openExternalLink };
 }
 
 test("unavailable Session bindings are hidden without quota reads", async () => {
@@ -182,4 +193,164 @@ test("a failed refresh retains cached usage with observable diagnostics", async 
   });
   expect(view.result.current.chrome.rows[0]?.data).toEqual(usage);
   expect(view.result.current.chrome.rows[0]?.error).toBeInstanceOf(Error);
+});
+
+const qwenUsage: SubscriptionUsage = {
+  plan: "Token Plan",
+  source: "qwen-cloud",
+  windows: [
+    {
+      bucket: "default",
+      durationSeconds: 2592000,
+      usedPercent: 20,
+      resetAt: null,
+      limitName: null,
+      meteredFeature: null,
+      contributions: null,
+    },
+  ],
+};
+
+function loginInstructions(connectionID = "one") {
+  return {
+    connectionID,
+    loginID: "login-1",
+    verificationURL: "https://example.test/verify",
+    pollIntervalSeconds: 0,
+    expiresAt: Date.now() + 60_000,
+  };
+}
+
+test("usage sign-in opens the verification URL and refreshes usage after completion", async () => {
+  const view = setup();
+  view.read.mockResolvedValue(usage);
+  const start = vi.spyOn(view.api, "startUsageLogin").mockResolvedValue(loginInstructions());
+  const first = deferred<UsageLoginStatus>();
+  const second = deferred<UsageLoginStatus>();
+  const poll = vi.spyOn(view.api, "pollUsageLogin");
+  poll.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+  act(() => {
+    view.result.current.signInChrome("one");
+  });
+  await waitFor(() => {
+    expect(view.result.current.chromeLogin).toMatchObject({
+      state: "pending",
+      connectionID: "one",
+      verificationURL: "https://example.test/verify",
+    });
+  });
+  expect(start).toHaveBeenCalledWith("one");
+  expect(view.openExternalLink).toHaveBeenCalledTimes(1);
+  expect(view.openExternalLink).toHaveBeenCalledWith("https://example.test/verify");
+  await act(async () => {
+    first.resolve({ state: "pending", pollIntervalSeconds: 0 });
+  });
+  await waitFor(() => {
+    expect(poll).toHaveBeenCalledTimes(2);
+  });
+  expect(view.result.current.chromeLogin.state).toBe("pending");
+  expect(view.read).not.toHaveBeenCalled();
+  await act(async () => {
+    second.resolve({ state: "complete", pollIntervalSeconds: null });
+  });
+  await waitFor(() => {
+    expect(view.result.current.chromeLogin.state).toBe("complete");
+  });
+  expect(poll).toHaveBeenNthCalledWith(1, "one", "login-1");
+  expect(poll).toHaveBeenNthCalledWith(2, "one", "login-1");
+  await waitFor(() => {
+    expect(view.read).toHaveBeenCalledWith("one");
+  });
+});
+
+for (const terminal of ["expired", "denied"] as const) {
+  test(`usage sign-in stops on ${terminal} without refreshing usage`, async () => {
+    const view = setup();
+    view.read.mockResolvedValue(usage);
+    vi.spyOn(view.api, "startUsageLogin").mockResolvedValue(loginInstructions());
+    vi.spyOn(view.api, "pollUsageLogin").mockResolvedValue({
+      state: terminal,
+      pollIntervalSeconds: null,
+    });
+    act(() => {
+      view.result.current.signInChrome("one");
+    });
+    await waitFor(() => {
+      expect(view.result.current.chromeLogin.state).toBe(terminal);
+    });
+    expect(view.read).not.toHaveBeenCalled();
+  });
+}
+
+for (const phase of ["start", "poll"] as const) {
+  test(`usage sign-in surfaces ${phase} failures`, async () => {
+    const view = setup();
+    const failure = new Error(`${phase} unavailable`);
+    if (phase === "start") {
+      vi.spyOn(view.api, "startUsageLogin").mockRejectedValue(failure);
+    } else {
+      vi.spyOn(view.api, "startUsageLogin").mockResolvedValue(loginInstructions());
+      vi.spyOn(view.api, "pollUsageLogin").mockRejectedValue(failure);
+    }
+    act(() => {
+      view.result.current.signInChrome("one");
+    });
+    await waitFor(() => {
+      expect(view.result.current.chromeLogin).toMatchObject({ state: "failed", connectionID: "one", error: failure });
+    });
+    expect(view.openExternalLink).toHaveBeenCalledTimes(phase === "start" ? 0 : 1);
+  });
+}
+
+function UsageHarness() {
+  const model = useSubscriptionUsageModel(null);
+  const open = useAtomSet(model.open);
+  useEffect(() => {
+    open();
+  }, [open]);
+  return <UsageContent model={model} />;
+}
+
+test("UsageContent offers sign-in for sign-in-required usage and refreshes after completion", async () => {
+  const services = createTestServices([]);
+  const openExternal = vi.spyOn(services.nativeBridge.links, "openExternal").mockResolvedValue(undefined);
+  let reads = 0;
+  vi.spyOn(services.api, "getSubscriptionConnections").mockResolvedValue([{ id: "qwen", supported: true }]);
+  vi.spyOn(services.api, "getSubscriptionUsage").mockImplementation(async () => {
+    reads += 1;
+    if (reads === 1) {
+      throw new SubscriptionReadError("Sign in required.", "quota", {
+        source: "qwen-cloud",
+        classification: "usage_sign_in_required",
+      });
+    }
+    return qwenUsage;
+  });
+  vi.spyOn(services.api, "startUsageLogin").mockResolvedValue(loginInstructions("qwen"));
+  const polled = deferred<UsageLoginStatus>();
+  vi.spyOn(services.api, "pollUsageLogin").mockReturnValue(polled.promise);
+  render(
+    <TestAppProviders services={services} skipAnimations>
+      <UsageHarness />
+    </TestAppProviders>,
+  );
+  const button = await screen.findByRole("button", { name: appI18n.t("subscriptionUsage.signIn") });
+  fireEvent.click(button);
+  await waitFor(() => {
+    expect(openExternal).toHaveBeenCalledWith("https://example.test/verify");
+  });
+  expect(await screen.findByText(appI18n.t("subscriptionUsage.signInPending"))).toBeInTheDocument();
+  await act(async () => {
+    polled.resolve({ state: "complete", pollIntervalSeconds: null });
+  });
+  await waitFor(() => {
+    expect(reads).toBe(2);
+  });
+  await waitFor(() => {
+    expect(screen.queryByRole("button", { name: appI18n.t("subscriptionUsage.signIn") })).toBeNull();
+  });
+  expect(
+    screen.getAllByText(appI18n.t("subscriptionUsage.remaining", { percent: 80 })).length,
+  ).toBeGreaterThan(0);
+  expect(screen.queryByText(appI18n.t("subscriptionUsage.signInPending"))).toBeNull();
 });
