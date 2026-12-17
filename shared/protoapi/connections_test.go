@@ -75,7 +75,7 @@ func TestConnectionFromProtoPersistsDeepSeekBase(t *testing.T) {
 func TestConnectionUsageSurvivesProtoTransport(t *testing.T) {
 	endpoint := "http://localhost:1234/v1"
 	env := "OPENCODE_API_KEY"
-	for _, usage := range []config.ConnectionUsage{config.ConnectionUsageOpenCodeGo} {
+	for _, usage := range []config.ConnectionUsage{config.ConnectionUsageOpenCodeGo, config.ConnectionUsageQwenCloud} {
 		connection := config.ProviderConnection{
 			Protocol:            config.ConnectionResponses,
 			Endpoint:            &endpoint,
@@ -102,9 +102,9 @@ func TestConnectionUsageSurvivesProtoTransport(t *testing.T) {
 func TestConnectionUsageProtoValidation(t *testing.T) {
 	endpoint := "http://localhost:1234/v1"
 	env := "OPENCODE_API_KEY"
-usage := authpb.ConnectionUsage_CONNECTION_USAGE_OPENCODE_GO
+	usage := authpb.ConnectionUsage_CONNECTION_USAGE_QWEN_CLOUD
 	if err := protoapi.Validate(&authpb.ConnectionDefinition{
-		Id: "opencode-go", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
+		Id: "qwen", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
 		Endpoint: &endpoint, EnvironmentVariable: &env, Usage: &usage,
 	}); err != nil {
 		t.Fatalf("API-key Responses connection with usage rejected: %v", err)
@@ -112,18 +112,19 @@ usage := authpb.ConnectionUsage_CONNECTION_USAGE_OPENCODE_GO
 	unspecified := authpb.ConnectionUsage_CONNECTION_USAGE_UNSPECIFIED
 	for name, definition := range map[string]*authpb.ConnectionDefinition{
 		"missing environment variable": {
-			Id: "opencode-go", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
+			Id: "qwen", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
 			Endpoint: &endpoint, Usage: &usage,
 		},
 		"non-Responses protocol": {
-			Id: "opencode-go", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_GROK_API_KEY,
+			Id: "qwen", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_GROK_API_KEY,
 			EnvironmentVariable: &env, Usage: &usage,
 		},
 		"unspecified usage": {
-			Id: "opencode-go", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
+			Id: "qwen", Protocol: authpb.ConnectionProtocol_CONNECTION_PROTOCOL_RESPONSES,
 			Endpoint: &endpoint, EnvironmentVariable: &env, Usage: &unspecified,
 		},
-	} {		if err := protoapi.Validate(definition); err == nil {
+	} {
+		if err := protoapi.Validate(definition); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}

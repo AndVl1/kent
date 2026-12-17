@@ -367,12 +367,16 @@ enum SubscriptionQuotaSource {
   SUBSCRIPTION_QUOTA_SOURCE_UNSPECIFIED = 0;
   SUBSCRIPTION_QUOTA_SOURCE_CHATGPT = 1;
   SUBSCRIPTION_QUOTA_SOURCE_GROK = 2;
-SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO = 3;
+  SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO = 3;
+  SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD = 4;
 }
+
 enum SubscriptionFailureClassification {
   SUBSCRIPTION_FAILURE_CLASSIFICATION_UNSPECIFIED = 0;
-SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD = 1;
+  SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD = 1;
+  SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED = 2;
 }
+
 message GrokUsageContributions {
   optional double build_used_percent = 1 [(buf.validate.field).double.finite = true];
   optional double chat_used_percent = 2 [(buf.validate.field).double.finite = true];
@@ -492,7 +496,9 @@ enum ConnectionProtocol {
 enum ConnectionUsage {
   CONNECTION_USAGE_UNSPECIFIED = 0;
   CONNECTION_USAGE_OPENCODE_GO = 1;
+  CONNECTION_USAGE_QWEN_CLOUD = 2;
 }
+
 enum ConnectionFailureReason {
   CONNECTION_FAILURE_REASON_UNSPECIFIED = 0;
   CONNECTION_FAILURE_REASON_ALREADY_EXISTS = 1;
@@ -669,7 +675,86 @@ message ConfigureConnectionResult {
   }
 }
 
-service AuthService {  rpc GetConnections(GetConnectionsRequest) returns (GetConnectionsResult) {
+enum UsageLoginState {
+  USAGE_LOGIN_STATE_UNSPECIFIED = 0;
+  USAGE_LOGIN_STATE_PENDING = 1;
+  USAGE_LOGIN_STATE_COMPLETE = 2;
+  USAGE_LOGIN_STATE_EXPIRED = 3;
+  USAGE_LOGIN_STATE_DENIED = 4;
+}
+
+message StartUsageLoginRequest {
+  string connection_id = 1 [(buf.validate.field).string.(kent.api.shared.connection_id) = true];
+}
+
+message UsageLoginInstructions {
+  string connection_id = 1 [(buf.validate.field).string.(kent.api.shared.connection_id) = true];
+  string login_id = 2 [
+    (buf.validate.field).string.uuid = true,
+    (buf.validate.field).string.(kent.api.shared.canonical_uuid_v4) = true
+  ];
+  string verification_url = 3 [(buf.validate.field).string.min_len = 1];
+  int64 poll_interval_seconds = 4 [(buf.validate.field).int64 = {gt: 0, lte: 9223372036}];
+  google.protobuf.Timestamp expires_at = 5;
+
+  option (buf.validate.message).cel = {
+    id: "kent.auth.usage_login_instructions.expires_at"
+    message: "expires_at must not be the zero instant"
+    expression: "!has(this.expires_at) || this.expires_at != timestamp('0001-01-01T00:00:00Z')"
+  };
+}
+
+message UsageLoginError {
+  string code = 1 [
+    (buf.validate.field).string.min_len = 1,
+    (kent.api.shared.kent_result_field).role = RESULT_FIELD_ROLE_ERROR_CODE
+  ];
+  oneof detail {
+    ConnectionFailureDetails connection_failure = 3 [(kent.api.shared.kent_result_field) = {
+      role: RESULT_FIELD_ROLE_ERROR_DETAIL
+      error_code: "connection_failure"
+    }];
+    kent.api.shared.InternalFailureDetails internal_failure = 2 [(kent.api.shared.kent_result_field) = {
+      role: RESULT_FIELD_ROLE_ERROR_DETAIL
+      error_code: "internal_failure"
+    }];
+  }
+}
+
+message StartUsageLoginResult {
+  oneof outcome {
+    option (buf.validate.oneof).required = true;
+    UsageLoginInstructions success = 1 [(kent.api.shared.kent_result_field).role = RESULT_FIELD_ROLE_SUCCESS];
+    UsageLoginError error = 2 [(kent.api.shared.kent_result_field).role = RESULT_FIELD_ROLE_ERROR];
+  }
+}
+
+message PollUsageLoginRequest {
+  string connection_id = 1 [(buf.validate.field).string.(kent.api.shared.connection_id) = true];
+  string login_id = 2 [
+    (buf.validate.field).string.uuid = true,
+    (buf.validate.field).string.(kent.api.shared.canonical_uuid_v4) = true
+  ];
+}
+
+message UsageLoginStatus {
+  UsageLoginState state = 1 [(buf.validate.field).enum = {
+    defined_only: true
+    not_in: [0]
+  }];
+  optional int64 poll_interval_seconds = 2 [(buf.validate.field).int64 = {gt: 0, lte: 9223372036}];
+}
+
+message PollUsageLoginResult {
+  oneof outcome {
+    option (buf.validate.oneof).required = true;
+    UsageLoginStatus success = 1 [(kent.api.shared.kent_result_field).role = RESULT_FIELD_ROLE_SUCCESS];
+    UsageLoginError error = 2 [(kent.api.shared.kent_result_field).role = RESULT_FIELD_ROLE_ERROR];
+  }
+}
+
+service AuthService {
+  rpc GetConnections(GetConnectionsRequest) returns (GetConnectionsResult) {
     option (kent.api.shared.kent_method) = {
       kind: OPERATION_KIND_UNARY
       authentication_stage: AUTHENTICATION_STAGE_PRE_SERVER
@@ -727,4 +812,23 @@ service AuthService {  rpc GetConnections(GetConnectionsRequest) returns (GetCon
     };
   }
 
+  rpc StartUsageLogin(StartUsageLoginRequest) returns (StartUsageLoginResult) {
+    option (kent.api.shared.kent_method) = {
+      kind: OPERATION_KIND_UNARY
+      authentication_stage: AUTHENTICATION_STAGE_PRE_SERVER
+      scope_policy: SCOPE_POLICY_NONE
+      direction: DIRECTION_CLIENT_TO_SERVER
+      unary_connection: UNARY_CONNECTION_MULTIPLEXED
+    };
+  }
+
+  rpc PollUsageLogin(PollUsageLoginRequest) returns (PollUsageLoginResult) {
+    option (kent.api.shared.kent_method) = {
+      kind: OPERATION_KIND_UNARY
+      authentication_stage: AUTHENTICATION_STAGE_PRE_SERVER
+      scope_policy: SCOPE_POLICY_NONE
+      direction: DIRECTION_CLIENT_TO_SERVER
+      unary_connection: UNARY_CONNECTION_MULTIPLEXED
+    };
+  }
 }

@@ -127,6 +127,9 @@ func (s *BootstrapService) ConfigureConnection(_ context.Context, req *authpb.Co
 		if err := s.connections.manager.RemoveOAuth(s.ctx, id); err != nil {
 			return nil, serverapi.NewConnectionRemovalFailure(id, serverapi.ConnectionRemovalCredentialClearFailure, err)
 		}
+		if err := s.connections.manager.RemoveUsageCredential(s.ctx, id); err != nil {
+			return nil, serverapi.NewConnectionRemovalFailure(id, serverapi.ConnectionRemovalCredentialClearFailure, err)
+		}
 		if err := config.RemoveProviderConnection(path, id); err != nil {
 			return nil, serverapi.NewConnectionRemovalFailure(id, serverapi.ConnectionRemovalDefinitionRemoveFailure, err)
 		}

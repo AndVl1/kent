@@ -100,7 +100,9 @@ type ConnectionUsage string
 
 const (
 	ConnectionUsageOpenCodeGo ConnectionUsage = "opencode-go"
+	ConnectionUsageQwenCloud  ConnectionUsage = "qwen-cloud"
 )
+
 type ProviderConnection struct {
 	Protocol            ConnectionProtocol
 	Endpoint            *string
@@ -193,8 +195,9 @@ func (c ProviderConnection) Validate() error {
 		}
 	}
 	if c.Usage != nil {
-switch *c.Usage {
-		case ConnectionUsageOpenCodeGo:			if c.Protocol != ConnectionResponses || c.EnvironmentVariable == nil || strings.TrimSpace(*c.EnvironmentVariable) == "" {
+		switch *c.Usage {
+		case ConnectionUsageOpenCodeGo, ConnectionUsageQwenCloud:
+			if c.Protocol != ConnectionResponses || c.EnvironmentVariable == nil || strings.TrimSpace(*c.EnvironmentVariable) == "" {
 				return fmt.Errorf("connection usage %q requires an API-key Responses connection with an environment variable", *c.Usage)
 			}
 		default:

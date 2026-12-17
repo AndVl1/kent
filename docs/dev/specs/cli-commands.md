@@ -291,6 +291,17 @@
 - Goal CLI never mutates Session storage directly. It submits Goal commands to the server.
 - Any `kent service` command that affects server state detects invocation by Kent itself and refuses to run because it is human-only.
 
+## Subscription Usage Sign-In
+
+- `kent usage login <connection>` signs in the named Provider Connection for Qwen Cloud Token Plan usage and waits for sign-in completion.
+- The command accepts exactly one Provider Connection ID. Missing, extra, or invalid arguments are usage errors that exit with status 2 before contacting the server.
+- The command starts sign-in through the server's usage-login RPC and displays the server-provided verification URL and a waiting state on standard output. It must not display or store access tokens, device tokens, login identifiers, or other credentials.
+- The command waits for the server-provided interval before each poll. When a pending poll response supplies a revised interval, subsequent waits use the revised interval.
+- Sign-in completion reports the signed-in connection on standard output and exits with status 0.
+- Sign-in expiry and denial report distinct failure messages on standard error and exit with status 1.
+- Remote connection, server, or invalid server-response failures report the failure on standard error and exit with status 1.
+- Interrupting the command stops only its waiting and prints `Interrupted` to standard error with exit status 130. The server-owned sign-in remains pending until it completes, is replaced, or expires.
+
 ## Headless Run And Shared Control
 
 - `kent run "prompt"` is the headless and subagent interface.

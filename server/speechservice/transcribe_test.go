@@ -118,24 +118,26 @@ protocol = "responses"
 endpoint = "https://api.openai.com/v1"
 `, server.URL)
 			request := transcribeSpeechWithCredential(t, invocation, test.credential, requests)
-			if got := request.headers.Get("x-opencode-session"); got != "stable-session-id" {
-				t.Fatalf("x-opencode-session = %q, want configured value", got)
+			if values := request.headers.Values("x-opencode-session"); len(values) != 1 || values[0] != "stable-session-id" {
+				t.Fatalf("x-opencode-session = %q, want single configured value", values)
 			}
 			if test.wantAuth != "" {
-				if got := request.headers.Get("Authorization"); got != test.wantAuth {
-					t.Fatalf("Authorization = %q, want %q", got, test.wantAuth)
+				if values := request.headers.Values("Authorization"); len(values) != 1 || values[0] != test.wantAuth {
+					t.Fatalf("Authorization = %q, want single %q", values, test.wantAuth)
 				}
 			} else if values := request.headers.Values("Authorization"); len(values) != 0 {
 				t.Fatalf("Authorization = %q, want absent for auth-less credential", values)
 			}
 			if test.wantContentTyp {
-				if got := request.headers.Get("Content-Type"); !strings.HasPrefix(got, "multipart/form-data; boundary=") {
-					t.Fatalf("Content-Type = %q, want multipart form data", got)
+				if values := request.headers.Values("Content-Type"); len(values) != 1 ||
+					!strings.HasPrefix(values[0], "multipart/form-data; boundary=") {
+					t.Fatalf("Content-Type = %q, want single multipart form data value", values)
 				}
 			}
 			if test.wantUserAgent {
-				if got, want := request.headers.Get("User-Agent"), llm.ProviderUserAgent(config.Command); got != want {
-					t.Fatalf("User-Agent = %q, want %q", got, want)
+				want := llm.ProviderUserAgent(config.Command)
+				if values := request.headers.Values("User-Agent"); len(values) != 1 || values[0] != want {
+					t.Fatalf("User-Agent = %q, want single %q", values, want)
 				}
 			}
 		})

@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"core/internal/testharness/databaseseed"
 	"core/internal/testharness/httpclient"
@@ -144,6 +145,70 @@ func TestConfigureConnectionRemovesSelectedDefinitionAndCredentials(t *testing.T
 
 	if _, err := service.ConfigureConnection(t.Context(), request); err != nil {
 		t.Fatalf("repeating removal should succeed: %v", err)
+	}
+}
+
+func TestConfigureConnectionRemovesAuxiliaryUsageCredentials(t *testing.T) {
+	initial := auth.EmptyState()
+	initial.Connections["work"] = auth.OAuthMethod{AccessToken: "work-token", AccountID: "work-account"}
+	initial.UsageConnections = map[config.ConnectionID]auth.UsageCredential{
+		"work":     {AccessToken: "work-usage", ExpiresAt: time.Now().Add(time.Hour)},
+		"personal": {AccessToken: "personal-usage", ExpiresAt: time.Now().Add(time.Hour)},
+	}
+	manager := auth.NewManager(auth.NewMemoryStore(initial), nil)
+	resolver := authServiceResolver(t, manager, func(string) (string, bool) {
+		t.Fatal("removing a connection read an environment secret")
+		return "", false
+	})
+	service := NewBootstrapService(context.Background(), resolver, auth.OpenAIOAuthOptions{})
+	request := &authpb.ConfigureConnectionRequest{
+		Change: &authpb.ConfigureConnectionRequest_RemoveConnectionId{RemoveConnectionId: "work"},
+	}
+
+	if _, err := service.ConfigureConnection(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	state, err := manager.Load(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[config.ConnectionID]auth.UsageCredential{
+		"personal": initial.UsageConnections["personal"],
+	}
+	if !reflect.DeepEqual(state.UsageConnections, want) {
+		t.Fatalf("usage credentials after removal = %+v, want %+v", state.UsageConnections, want)
+	}
+	if _, present := state.Connections["work"]; present {
+		t.Fatal("removed connection retains OAuth credentials")
+	}
+	if _, err := service.ConfigureConnection(t.Context(), request); err != nil {
+		t.Fatalf("repeating removal should succeed: %v", err)
+	}
+}
+
+func TestConfigureConnectionUsageCredentialRemovalFailurePreservesDefinition(t *testing.T) {
+	saveErr := errors.New("usage credential store write failed")
+	initial := auth.EmptyState()
+	initial.UsageConnections = map[config.ConnectionID]auth.UsageCredential{"work": {AccessToken: "work-usage", ExpiresAt: time.Now().Add(time.Hour)}}
+	store := connectionRemovalFailingStore{MemoryStore: auth.NewMemoryStore(initial), saveErr: saveErr}
+	manager := auth.NewManager(store, nil)
+	resolver := authServiceResolver(t, manager, nil)
+	service := NewBootstrapService(context.Background(), resolver, auth.OpenAIOAuthOptions{})
+	_, err := service.ConfigureConnection(t.Context(), &authpb.ConfigureConnectionRequest{
+		Change: &authpb.ConfigureConnectionRequest_RemoveConnectionId{RemoveConnectionId: "work"},
+	})
+	var failure *serverapi.ConnectionFailure
+	if !errors.As(err, &failure) || failure.Details.Reason != authpb.ConnectionFailureReason_CONNECTION_FAILURE_REASON_CREDENTIAL_CLEAR_FAILED ||
+		failure.Details.GetConnectionId() != "work" || failure.Details.GetDiagnostic() != saveErr.Error() {
+		t.Fatalf("usage credential removal failure details = %+v, want typed credential-clear failure: %v", failure, err)
+	}
+	app, configErr := config.LoadGlobal(config.LoadOptions{ConfigRoot: resolver.root})
+	if configErr != nil || app.Settings.Connections["work"].Protocol == "" {
+		t.Fatalf("usage credential write failure removed the connection definition: %v", configErr)
+	}
+	state, stateErr := manager.Load(t.Context())
+	if stateErr != nil || state.UsageConnections["work"] != initial.UsageConnections["work"] {
+		t.Fatalf("usage credentials after failed clear = %+v, %v", state, stateErr)
 	}
 }
 
