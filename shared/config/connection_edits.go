@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"strings"
 )
@@ -167,6 +168,12 @@ func connectionSettingsTable(connection ProviderConnection) map[string]any {
 	}
 	if connection.SpeechToTextModel != nil {
 		table["speech_to_text_model"] = *connection.SpeechToTextModel
+	}
+	if len(connection.Headers) > 0 {
+		table["headers"] = maps.Clone(connection.Headers)
+	}
+	if connection.Usage != nil {
+		table["usage"] = string(*connection.Usage)
 	}
 	if connection.Capabilities != (ProviderCapabilitiesOverride{}) {
 		table["provider_capabilities"] = connection.Capabilities

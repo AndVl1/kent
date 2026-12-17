@@ -320,6 +320,12 @@ message StatusFacts {
   ProviderFacts provider = 2 [(buf.validate.field).required = true];
   string connection_id = 7 [(buf.validate.field).string.(kent.api.shared.connection_id) = true];
   ConnectionFacts session_connection = 8;
+  optional ConnectionUsage usage = 9 [
+    (buf.validate.field).enum = {
+      defined_only: true
+      not_in: [0]
+    }
+  ];
   oneof method_facts {
     OAuthFacts oauth = 4;
     APIKeyFacts api_key = 5;
@@ -361,13 +367,12 @@ enum SubscriptionQuotaSource {
   SUBSCRIPTION_QUOTA_SOURCE_UNSPECIFIED = 0;
   SUBSCRIPTION_QUOTA_SOURCE_CHATGPT = 1;
   SUBSCRIPTION_QUOTA_SOURCE_GROK = 2;
+SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO = 3;
 }
-
 enum SubscriptionFailureClassification {
   SUBSCRIPTION_FAILURE_CLASSIFICATION_UNSPECIFIED = 0;
-  SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD = 1;
+SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD = 1;
 }
-
 message GrokUsageContributions {
   optional double build_used_percent = 1 [(buf.validate.field).double.finite = true];
   optional double chat_used_percent = 2 [(buf.validate.field).double.finite = true];
@@ -484,6 +489,10 @@ enum ConnectionProtocol {
   CONNECTION_PROTOCOL_DEEPSEEK_API_KEY = 6;
 }
 
+enum ConnectionUsage {
+  CONNECTION_USAGE_UNSPECIFIED = 0;
+  CONNECTION_USAGE_OPENCODE_GO = 1;
+}
 enum ConnectionFailureReason {
   CONNECTION_FAILURE_REASON_UNSPECIFIED = 0;
   CONNECTION_FAILURE_REASON_ALREADY_EXISTS = 1;
@@ -550,6 +559,12 @@ message ConnectionDefinition {
       expression: "this.trim() != ''"
     }
   ];
+  optional ConnectionUsage usage = 7 [
+    (buf.validate.field).enum = {
+      defined_only: true
+      not_in: [0]
+    }
+  ];
 
   option (buf.validate.message).cel = {
     id: "kent.auth.connection.protocol_fields"
@@ -563,6 +578,11 @@ message ConnectionDefinition {
       "this.id.trim() != '' && "
       "(!has(this.endpoint) || this.endpoint.trim() != '') && "
       "(!has(this.environment_variable) || this.environment_variable.trim() != '')"
+  };
+  option (buf.validate.message).cel = {
+    id: "kent.auth.connection.usage"
+    message: "connection usage requires an API-key Responses connection with an environment variable"
+    expression: "!has(this.usage) || (this.protocol == 1 && has(this.environment_variable))"
   };
 }
 
@@ -649,8 +669,7 @@ message ConfigureConnectionResult {
   }
 }
 
-service AuthService {
-  rpc GetConnections(GetConnectionsRequest) returns (GetConnectionsResult) {
+service AuthService {  rpc GetConnections(GetConnectionsRequest) returns (GetConnectionsResult) {
     option (kent.api.shared.kent_method) = {
       kind: OPERATION_KIND_UNARY
       authentication_stage: AUTHENTICATION_STAGE_PRE_SERVER
@@ -707,4 +726,5 @@ service AuthService {
       unary_connection: UNARY_CONNECTION_MULTIPLEXED
     };
   }
+
 }

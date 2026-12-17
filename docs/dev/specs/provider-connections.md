@@ -124,9 +124,28 @@
 - Provider authentication failure must not automatically retry or replay the failed request or select another connection.
 - Re-authentication must be allowed during execution. Already-sent requests must continue. Subsequent HTTP requests and new WebSocket handshakes must use the credentials saved by re-authentication without reopening the terminal Session. Re-authentication must not replace credentials on an open WebSocket, cancel, replay, or reroute work, or change unrelated connections.
 
+## Connection HTTP Headers
+
+- Global connection configuration must accept an optional `headers` TOML map from static HTTP header names to values. Operators may write the map inline as `headers = { "name" = "value" }` or as a `[connections.<id>.headers]` table.
+- Custom headers are available to every connection protocol, including auth-less and API-key connections. A connection without `headers` must behave unchanged.
+- Kent must send a connection's custom headers on every outbound request to that connection's endpoint, including model requests, compaction, Responses WebSocket handshakes, and speech requests.
+- Header names must be valid HTTP header field names. Header values must be valid HTTP header field values without carriage returns or line feeds.
+- An empty header map must be rejected. Header names must be unique after case-insensitive name canonicalization.
+- Connection configuration must reject the hop-by-hop headers `Connection`, `Keep-Alive`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Transfer-Encoding`, and `Upgrade`. It must reject `Host`, `Content-Length`, `Authorization`, and `User-Agent`.
+- The authentication layer must set `Authorization` and must take precedence over custom headers. Provider-required protocol headers must take precedence over custom headers with the same name. Kent must set its client identity header itself.
+- Custom header names and values must remain on the server. They must not appear in client protocol messages, logs, or diagnostics. A validation error may name the offending header and must not include its value.
+
+## Connection Usage Sources
+
+- Global connection configuration must accept an optional `usage` value that selects a subscription usage source. Supported value is `opencode-go`.
+- A connection may declare `usage` only when its protocol is `responses` and it sets a nonempty `environment_variable`. Unknown usage values and usage on unsupported connections must be rejected.
+- Connections without `usage` must behave unchanged, including API-key, auth-less, and subscription protocols.
+- A connection with `usage = "opencode-go"` must request usage from the provider's usage service using that connection's API-key environment value as a bearer credential. It must report rolling five-hour, weekly seven-day, and monthly thirty-day windows with used percentage and reset time.
+- A connection with a configured usage source must show its usage in the existing status and subscription-usage surfaces, including in the Desktop subscription-usage popup. A connection without a configured usage source must remain omitted from subscription usage.
+- A usage lookup failure, missing credentials, or malformed usage must appear as a failure state for that connection. Empty usage must not appear as success. Usage lookup must not interrupt chat, retry automatically, or switch connections.
 ## Desktop subscription usage
 
-- Desktop must present subscription usage as read-only Provider Connection information. It must omit API-key, no-auth, and other connections without subscription usage support.
+- Desktop must present subscription usage as read-only Provider Connection information. It must omit connections that have no configured usage source and no subscription usage support.
 - Desktop may load the complete configured connection catalog for subscription-usage inspection. The popup must render its connection rows lazily.
 - Each connection's usage display must show its name and supplied plan, all supplied quota windows, and each supplied reset countdown. Ordinary subscription windows must show allowance remaining. Grok must show its supplied Build and Chat consumption breakdown.
 - Desktop must fetch quota when a subscription-usage popup opens and refresh it on reopening. Opening the navigation Chrome popup must fetch all supported subscription connections with a small fixed limit on simultaneous requests. Chat and navigation Chrome must share cached usage results for the same connection. Desktop must not poll quota periodically.
