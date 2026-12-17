@@ -516,6 +516,171 @@ func TestGrokBillingOrdinaryFailuresRetainDiagnostics(t *testing.T) {
 	}
 }
 
+func TestOpenCodeGoStatusReportsThreeUsageWindows(t *testing.T) {
+	service, id := openCodeGoStatusTestService(t, func(name string) (string, bool) {
+		return "secret-opencode-key", name == "OPENCODE_API_KEY"
+	})
+	var method, requestURL, authorization, userAgent string
+	withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+		method = request.Method
+		requestURL = request.URL.String()
+		authorization = request.Header.Get("Authorization")
+		userAgent = request.Header.Get("User-Agent")
+		return statusJSONResponse(http.StatusOK, `{
+			"usage": {
+				"rolling": {"status":"ok","percent":0,"resetsAt":"2026-12-16T22:00:00.000Z"},
+				"weekly": {"percent":3,"resetsAt":"2026-12-21T00:00:00Z"},
+				"monthly": {"percent":21,"resetsAt":"2027-01-09T21:26:23.000Z"}
+			}
+		}`, request), nil
+	})
+	status, err := service.GetStatus(t.Context(), &authpb.GetStatusRequest{
+		Provider: &authpb.ProviderSelection{ConnectionId: id},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := status.GetResolution().GetKnown()
+	if facts == nil || facts.GetUsage() != authpb.ConnectionUsage_CONNECTION_USAGE_OPENCODE_GO {
+		t.Fatalf("status facts usage = %+v", facts)
+	}
+	subscription := status.GetSubscription()
+	if !subscription.GetApplicable() ||
+		subscription.GetQuotaSource() != authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO ||
+		subscription.GetFailure() != nil || subscription.Plan != nil {
+		t.Fatalf("OpenCode Go subscription = %+v", subscription)
+	}
+	windows := subscription.GetWindows()
+	if len(windows) != 3 {
+		t.Fatalf("OpenCode Go usage windows = %+v", windows)
+	}
+	for index, expected := range []struct {
+		duration uint32
+		percent  float64
+		resetAt  time.Time
+	}{
+		{18000, 0, time.Date(2026, time.December, 16, 22, 0, 0, 0, time.UTC)},
+		{604800, 3, time.Date(2026, time.December, 21, 0, 0, 0, 0, time.UTC)},
+		{2592000, 21, time.Date(2027, time.January, 9, 21, 26, 23, 0, time.UTC)},
+	} {
+		window := windows[index]
+		if window.GetBucket() != authpb.SubscriptionWindowBucket_SUBSCRIPTION_WINDOW_BUCKET_DEFAULT ||
+			window.GetDurationSeconds() != expected.duration ||
+			window.GetUsedPercent() != expected.percent ||
+			window.GetResetAt() == nil || !window.GetResetAt().AsTime().Equal(expected.resetAt) {
+			t.Fatalf("OpenCode Go window %d = %+v", index, window)
+		}
+	}
+	if method != http.MethodGet || requestURL != "https://opencode.ai/zen/go/v1/usage" ||
+		authorization != "Bearer secret-opencode-key" || userAgent != "kent/dev" {
+		t.Fatalf("OpenCode Go request = %s %s authorization %q user-agent %q", method, requestURL, authorization, userAgent)
+	}
+}
+
+func TestOpenCodeGoStatusReportsUsageFailures(t *testing.T) {
+	validResponse := func(rolling, weekly, monthly string) string {
+		return `{"usage":{"rolling":` + rolling + `,"weekly":` + weekly + `,"monthly":` + monthly + `}}`
+	}
+	okRolling := `{"status":"ok","percent":0,"resetsAt":"2026-12-16T22:00:00Z"}`
+	okWeekly := `{"percent":3,"resetsAt":"2026-12-21T00:00:00Z"}`
+	okMonthly := `{"percent":21,"resetsAt":"2027-01-09T21:26:23Z"}`
+	for _, tc := range []struct {
+		name       string
+		statusCode int
+		body       string
+	}{
+		{name: "missing usage", body: `{}`},
+		{name: "missing rolling window", body: validResponse(`null`, okWeekly, okMonthly)},
+		{name: "missing weekly window", body: validResponse(okRolling, `null`, okMonthly)},
+		{name: "missing monthly window", body: validResponse(okRolling, okWeekly, `null`)},
+		{name: "rolling status not ok", body: validResponse(`{"status":"degraded","percent":0,"resetsAt":"2026-12-16T22:00:00Z"}`, okWeekly, okMonthly)},
+		{name: "rolling status blank", body: validResponse(`{"status":"","percent":0,"resetsAt":"2026-12-16T22:00:00Z"}`, okWeekly, okMonthly)},
+		{name: "missing percent", body: validResponse(`{"status":"ok","resetsAt":"2026-12-16T22:00:00Z"}`, okWeekly, okMonthly)},
+		{name: "negative percent", body: validResponse(`{"status":"ok","percent":-1,"resetsAt":"2026-12-16T22:00:00Z"}`, okWeekly, okMonthly)},
+		{name: "percent above 100", body: validResponse(okRolling, `{"percent":101,"resetsAt":"2026-12-21T00:00:00Z"}`, okMonthly)},
+		{name: "missing resetsAt", body: validResponse(okRolling, okWeekly, `{"percent":21}`)},
+		{name: "invalid resetsAt", body: validResponse(okRolling, okWeekly, `{"percent":21,"resetsAt":"not-a-time"}`)},
+		{name: "zero resetsAt", body: validResponse(okRolling, okWeekly, `{"percent":21,"resetsAt":"0001-01-01T00:00:00Z"}`)},
+		{name: "malformed JSON", body: `{`},
+		{name: "unauthorized", statusCode: http.StatusUnauthorized, body: `{"error":"invalid api key"}`},
+		{name: "server error", statusCode: http.StatusInternalServerError, body: `{"error":"upstream failure"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusCode := tc.statusCode
+			if statusCode == 0 {
+				statusCode = http.StatusOK
+			}
+			service, id := openCodeGoStatusTestService(t, func(name string) (string, bool) {
+				return "secret-opencode-key", name == "OPENCODE_API_KEY"
+			})
+			withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+				return statusJSONResponse(statusCode, tc.body, request), nil
+			})
+			status, err := service.GetStatus(t.Context(), &authpb.GetStatusRequest{
+				Provider: &authpb.ProviderSelection{ConnectionId: id},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if status.GetResolution().GetKnown() == nil {
+				t.Fatalf("OpenCode Go status facts = %+v", status)
+			}
+			subscription := status.GetSubscription()
+			if !subscription.GetApplicable() ||
+				subscription.GetQuotaSource() != authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO ||
+				subscription.GetFailure() == nil || subscription.GetFailure().GetCause() == "" ||
+				len(subscription.GetWindows()) != 0 || subscription.Plan != nil {
+				t.Fatalf("OpenCode Go failure facts = %+v", subscription)
+			}
+		})
+	}
+}
+
+func TestOpenCodeGoStatusMissingKeyReportsEnvironmentVariable(t *testing.T) {
+	service, id := openCodeGoStatusTestService(t, func(string) (string, bool) { return "", false })
+	requests := 0
+	withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+		requests++
+		return statusJSONResponse(http.StatusOK, `{}`, request), nil
+	})
+	status, err := service.GetStatus(t.Context(), &authpb.GetStatusRequest{
+		Provider: &authpb.ProviderSelection{ConnectionId: id},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := status.GetResolution().GetKnown()
+	if facts == nil || facts.GetUsage() != authpb.ConnectionUsage_CONNECTION_USAGE_OPENCODE_GO ||
+		facts.GetApiKey().GetEnvironmentVariable() != "OPENCODE_API_KEY" {
+		t.Fatalf("OpenCode Go status facts = %+v", facts)
+	}
+	subscription := status.GetSubscription()
+	if !subscription.GetApplicable() ||
+		subscription.GetQuotaSource() != authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_OPENCODE_GO ||
+		subscription.GetFailure() == nil || !strings.Contains(subscription.GetFailure().GetCause(), "OPENCODE_API_KEY") ||
+		len(subscription.GetWindows()) != 0 || requests != 0 {
+		t.Fatalf("OpenCode Go missing key facts = %+v, requests=%d", subscription, requests)
+	}
+}
+
+func openCodeGoStatusTestService(t *testing.T, lookup func(string) (string, bool)) (*StatusService, string) {
+	t.Helper()
+	resolver := authServiceResolver(t, nil, lookup)
+	endpoint := "https://opencode.ai/inference/go/openai/v1"
+	environmentVariable := "OPENCODE_API_KEY"
+	usage := config.ConnectionUsageOpenCodeGo
+	id := config.ConnectionID("opencode-go")
+	if err := config.AddProviderConnection(filepath.Join(resolver.root, "config.toml"), id, config.ProviderConnection{
+		Protocol:            config.ConnectionResponses,
+		Endpoint:            &endpoint,
+		EnvironmentVariable: &environmentVariable,
+		Usage:               &usage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return NewStatusService(resolver, nil), string(id)
+}
+
 func grokStatusTestService(t *testing.T, protocol config.ConnectionProtocol) (*StatusService, string) {
 	t.Helper()
 	id := config.ConnectionID(protocol)
