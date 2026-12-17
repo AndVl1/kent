@@ -7,7 +7,12 @@ import * as Clock from "effect/Clock";
 import { RotateCw } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useTranslation } from "react-i18next";
-import { errorMessage, type SubscriptionUsage, type SubscriptionWindow } from "@/api";
+import {
+  SubscriptionReadError,
+  errorMessage,
+  type SubscriptionUsage,
+  type SubscriptionWindow,
+} from "@/api";
 import { formatDuration } from "@/app-facade";
 import {
   AnimatedChipSummary,
@@ -19,7 +24,7 @@ import {
   Spinner,
   VirtualizedInfiniteList,
 } from "@/ui";
-import type { createSubscriptionUsageModel } from "./model";
+import type { createSubscriptionUsageModel, UsageLoginView } from "./model";
 import { presentUsageWindow } from "./presentation";
 import "./subscriptionUsage.css";
 
@@ -33,6 +38,8 @@ export function UsageContent({
   const state = useAtomValue(model.state);
   const busy = useAtomValue(model.busy);
   const retry = useAtomSet(model.retry);
+  const login = useAtomValue(model.login);
+  const signIn = useAtomSet(model.signIn);
   useAtomMount(model.open);
   const rows = state.rows.filter((row) => row.data !== null || row.error !== null);
   const viewportStyle: CSSProperties & Record<"--usage-row-count", number> = {
@@ -67,7 +74,7 @@ export function UsageContent({
             <VirtualizedInfiniteList
               items={rows}
               getItemKey={(row) => row.id}
-              renderItem={(row) => <ConnectionUsage row={row} />}
+              renderItem={(row) => <ConnectionUsage row={row} login={login} signIn={signIn} />}
               estimateSize={() => 112}
               hasNextPage={false}
               isFetchingNextPage={false}
@@ -77,7 +84,7 @@ export function UsageContent({
             />
           </div>
         ) : (
-          rows.map((row) => <ConnectionUsage key={row.id} row={row} />)
+          rows.map((row) => <ConnectionUsage key={row.id} row={row} login={login} signIn={signIn} />)
         )}
       </section>
     </AnimatedSize>
@@ -86,7 +93,18 @@ export function UsageContent({
 
 type UsageRow = Readonly<{ id: string; data: SubscriptionUsage | null | undefined; error: unknown }>;
 
-function ConnectionUsage({ row }: Readonly<{ row: UsageRow }>) {
+function ConnectionUsage({
+  row,
+  login,
+  signIn,
+}: Readonly<{
+  row: UsageRow;
+  login: UsageLoginView;
+  signIn: (connectionID: string) => void;
+}>) {
+  const signInRequired =
+    row.error instanceof SubscriptionReadError &&
+    row.error.classification === "usage_sign_in_required";
   return (
     <AnimatedReveal>
       <AnimatedSize contentClassName="subscription-usage-connection">
@@ -112,8 +130,45 @@ function ConnectionUsage({ row }: Readonly<{ row: UsageRow }>) {
             </AnimatePresence>
           </div>
         )}
+        {signInRequired && <UsageSignIn connectionID={row.id} login={login} signIn={signIn} />}
       </AnimatedSize>
     </AnimatedReveal>
+  );
+}
+
+function UsageSignIn({
+  connectionID,
+  login,
+  signIn,
+}: Readonly<{
+  connectionID: string;
+  login: UsageLoginView;
+  signIn: (connectionID: string) => void;
+}>) {
+  const { t } = useTranslation();
+  const rowLogin = login.state !== "idle" && login.connectionID === connectionID ? login : null;
+  const signingIn = rowLogin?.state === "starting" || rowLogin?.state === "pending";
+  const anySigningIn = login.state === "starting" || login.state === "pending";
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-[var(--space-2)]">
+      {rowLogin?.state === "pending" && <span>{t("subscriptionUsage.signInPending")}</span>}
+      {rowLogin?.state === "complete" && <span>{t("subscriptionUsage.signInComplete")}</span>}
+      {rowLogin?.state === "expired" && <span>{t("subscriptionUsage.signInExpired")}</span>}
+      {rowLogin?.state === "denied" && <span>{t("subscriptionUsage.signInDenied")}</span>}
+      {rowLogin?.state === "failed" && (
+        <span className="subscription-usage-error">{t("subscriptionUsage.signInFailed")}</span>
+      )}
+      <Button
+        variant="primary-outline"
+        loading={signingIn}
+        disabled={anySigningIn}
+        onClick={() => {
+          signIn(connectionID);
+        }}
+      >
+        {t("subscriptionUsage.signIn")}
+      </Button>
+    </div>
   );
 }
 

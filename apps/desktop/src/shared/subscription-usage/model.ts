@@ -1,5 +1,7 @@
 import { QueriesObserver, QueryObserver, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Result from "effect/Result";
 import * as Atom from "effect/reactivity/Atom";
 import { SubscriptionReadError, type ApiService, type SubscriptionUsage } from "@/api";
 import { queryAtom, queryKeys } from "@/app-facade";
@@ -13,14 +15,30 @@ const explicitReads = {
   refetchOnMount: false,
 } as const;
 
+export type UsageLoginView =
+  | Readonly<{ state: "idle" }>
+  | Readonly<{ state: "starting"; connectionID: string }>
+  | Readonly<{
+      state: "pending";
+      connectionID: string;
+      verificationURL: string;
+      expiresAt: number | null;
+    }>
+  | Readonly<{ state: "complete"; connectionID: string }>
+  | Readonly<{ state: "expired"; connectionID: string }>
+  | Readonly<{ state: "denied"; connectionID: string }>
+  | Readonly<{ state: "failed"; connectionID: string; error: unknown }>;
+
 export function createSubscriptionUsageModel({
   api,
   client,
   sessionID,
+  openExternalLink,
 }: Readonly<{
   api: ApiService;
   client: QueryClient;
   sessionID: string | null;
+  openExternalLink: (url: string) => void;
 }>) {
   const catalogObserver = new QueryObserver(client, {
     queryKey: queryKeys.subscriptionCatalog(),
@@ -135,15 +153,76 @@ export function createSubscriptionUsageModel({
           return;
         yield* refresh(true);
       }),
+  );
+  const login = Atom.make<UsageLoginView>({ state: "idle" });
+  let activeSignIn = false;
+  const signIn = Atom.fn<string>()(
+    (connectionID) =>
+      Effect.suspend(() => {
+        if (activeSignIn) return Effect.void;
+        activeSignIn = true;
+        return runSignIn(connectionID).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              activeSignIn = false;
+            }),
+          ),
+        );
+      }),
     { concurrent: true },
   );
+  function runSignIn(connectionID: string) {
+    return Effect.gen(function* () {
+      yield* Atom.set(login, { state: "starting", connectionID });
+      const started = yield* Effect.tryPromise({
+        try: () => api.startUsageLogin(connectionID),
+        catch: (cause) => new UsageLoginError({ cause }),
+      }).pipe(Effect.result);
+      if (Result.isFailure(started)) {
+        yield* Atom.set(login, { state: "failed", connectionID, error: started.failure.cause });
+        return;
+      }
+      const instructions = started.success;
+      openExternalLink(instructions.verificationURL);
+      yield* Atom.set(login, {
+        state: "pending",
+        connectionID,
+        verificationURL: instructions.verificationURL,
+        expiresAt: instructions.expiresAt,
+      });
+      let interval = instructions.pollIntervalSeconds;
+      while (true) {
+        yield* Effect.sleep(Math.max(0, interval * 1000));
+        const polled = yield* Effect.tryPromise({
+          try: () => api.pollUsageLogin(connectionID, instructions.loginID),
+          catch: (cause) => new UsageLoginError({ cause }),
+        }).pipe(Effect.result);
+        if (Result.isFailure(polled)) {
+          yield* Atom.set(login, { state: "failed", connectionID, error: polled.failure.cause });
+          return;
+        }
+        const status = polled.success;
+        if (status.pollIntervalSeconds !== null) interval = status.pollIntervalSeconds;
+        if (status.state === "pending") continue;
+        yield* Atom.set(login, { state: status.state, connectionID });
+        if (status.state === "complete") {
+          yield* Effect.promise(async () =>
+            client.fetchQuery(usageOptions(connectionID)).catch(() => undefined),
+          );
+        }
+        return;
+      }
+    });
+  }
   const busy = Atom.make((get) => get(open).waiting || get(retry).waiting || get(state).loading);
   const visible = Atom.make((get) => {
     const result = get(catalog);
     return !result.isSuccess || result.data.some((connection) => connection.supported);
   });
-  return { state, open, retry, busy, visible } as const;
+  return { state, open, retry, busy, visible, login, signIn } as const;
 }
+
+class UsageLoginError extends Data.TaggedError("UsageLoginError")<{ cause: unknown }> {}
 
 const resolvePrerequisite = Effect.fnUntraced(function* <T, K extends QueryKey>(
   observer: QueryObserver<T, Error, T, T, K>,
