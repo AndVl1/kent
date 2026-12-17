@@ -107,11 +107,12 @@ export type ApiSubscription = Readonly<{
 
 export interface ApiService {
   speechAvailability(): Promise<SpeechAvailable | null>;
-getSubscriptionConnections(): Promise<readonly SubscriptionConnection[]>;
+  getSubscriptionConnections(): Promise<readonly SubscriptionConnection[]>;
   getSubscriptionBinding(sessionID: string): Promise<SubscriptionBinding | null>;
   getSubscriptionUsage(connectionID: string): Promise<SubscriptionUsage | null>;
   startUsageLogin(connectionID: string): Promise<UsageLoginInstructions>;
-  pollUsageLogin(connectionID: string, loginID: string): Promise<UsageLoginStatus>;  readonly chat: ChatApi;
+  pollUsageLogin(connectionID: string, loginID: string): Promise<UsageLoginStatus>;
+  readonly chat: ChatApi;
 
   observeProcesses(target: ProcessScope): Stream.Stream<readonly DesktopProcess[], ProcessObservationError>;
   killProcess(processID: string): Promise<void>;

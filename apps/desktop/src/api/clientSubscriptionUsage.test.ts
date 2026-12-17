@@ -12,7 +12,8 @@ import {
   SubscriptionFactsSchema,
   UsageLoginState,
   type SubscriptionFacts,
-} from "@app/server-api-contract/gen/kent/api/auth/auth_pb";import { FakeRpcTransport, unexpectedProjectOverflow } from "@/test-support/api";
+} from "@app/server-api-contract/gen/kent/api/auth/auth_pb";
+import { FakeRpcTransport, unexpectedProjectOverflow } from "@/test-support/api";
 import { ApiClient } from "./client";
 
 const loginID = "9a033091-f67a-4e1d-9a6a-05caec0c03b0";
@@ -22,7 +23,8 @@ function statusResult(options: {
   usage?: ConnectionUsage;
   partialFailure?: string | undefined;
   subscription?: SubscriptionFacts | undefined;
-}) {  const { method, partialFailure, subscription, usage } = options;
+}) {
+  const { method, partialFailure, subscription, usage } = options;
   return create(AuthService.method.getStatus.output, {
     outcome: {
       case: "success",
@@ -75,6 +77,15 @@ function clientWithStatus(result: ReturnType<typeof statusResult>) {
 
 function client(method: AuthMethod, partialFailure?: string, subscription?: SubscriptionFacts) {
   return clientWithStatus(statusResult({ method, partialFailure, subscription }));
+}
+
+async function rejected(operation: () => Promise<unknown>): Promise<unknown> {
+  try {
+    await operation();
+  } catch (error) {
+    return error;
+  }
+  throw new Error("Expected operation to reject.");
 }
 test("optional plan and reset remain absent at the descriptor boundary", async () => {
   expect(await client(AuthMethod.OAUTH).getSubscriptionUsage("connection")).toMatchObject({
@@ -216,36 +227,55 @@ test("catalog marks usage connections as supported", async () => {
 });
 
 test.each([
-  { quotaSource: SubscriptionQuotaSource.OPENCODE_GO, usage: ConnectionUsage.OPENCODE_GO, source: "opencode-go" },
-  { quotaSource: SubscriptionQuotaSource.QWEN_CLOUD, usage: ConnectionUsage.QWEN_CLOUD, source: "qwen-cloud" },
-] as const)("maps $source quota usage and supports its session binding", async ({ quotaSource, usage, source }) => {
-  const api = clientWithStatus(
-    statusResult({
-      method: AuthMethod.API_KEY,
-      usage,
-subscription: create(SubscriptionFactsSchema, {
-        applicable: true,
-        quotaSource,
-        windows: [{ bucket: SubscriptionWindowBucket.DEFAULT, durationSeconds: 18000, usedPercent: 40 }],
-      }),    }),
-  );
-  expect(await api.getSubscriptionUsage("connection")).toMatchObject({ source, windows: [{ usedPercent: 40 }] });
-  expect(await api.getSubscriptionBinding(loginID)).toEqual({ connectionID: "connection", supported: true });
-});
+  {
+    quotaSource: SubscriptionQuotaSource.OPENCODE_GO,
+    usage: ConnectionUsage.OPENCODE_GO,
+    source: "opencode-go",
+  },
+  {
+    quotaSource: SubscriptionQuotaSource.QWEN_CLOUD,
+    usage: ConnectionUsage.QWEN_CLOUD,
+    source: "qwen-cloud",
+  },
+] as const)(
+  "maps $source quota usage and supports its session binding",
+  async ({ quotaSource, usage, source }) => {
+    const api = clientWithStatus(
+      statusResult({
+        method: AuthMethod.API_KEY,
+        usage,
+        subscription: create(SubscriptionFactsSchema, {
+          applicable: true,
+          quotaSource,
+          windows: [{ bucket: SubscriptionWindowBucket.DEFAULT, durationSeconds: 18000, usedPercent: 40 }],
+        }),
+      }),
+    );
+    expect(await api.getSubscriptionUsage("connection")).toMatchObject({
+      source,
+      windows: [{ usedPercent: 40 }],
+    });
+    expect(await api.getSubscriptionBinding(loginID)).toEqual({
+      connectionID: "connection",
+      supported: true,
+    });
+  },
+);
 
 test("usage sign-in-required failures remain structured quota errors", async () => {
   const api = clientWithStatus(
     statusResult({
       method: AuthMethod.API_KEY,
       usage: ConnectionUsage.QWEN_CLOUD,
-subscription: create(SubscriptionFactsSchema, {
+      subscription: create(SubscriptionFactsSchema, {
         applicable: true,
         quotaSource: SubscriptionQuotaSource.QWEN_CLOUD,
         failure: { cause: "Usage sign-in required" },
         failureClassification: SubscriptionFailureClassification.USAGE_SIGN_IN_REQUIRED,
-      }),    }),
+      }),
+    }),
   );
-  await expect(api.getSubscriptionUsage("connection")).rejects.toMatchObject({
+  expect(await rejected(async () => api.getSubscriptionUsage("connection"))).toMatchObject({
     kind: "quota",
     source: "qwen-cloud",
     classification: "usage_sign_in_required",
@@ -287,31 +317,34 @@ test.each([
   { state: UsageLoginState.COMPLETE, interval: undefined, expectedState: "complete", expectedInterval: null },
   { state: UsageLoginState.EXPIRED, interval: undefined, expectedState: "expired", expectedInterval: null },
   { state: UsageLoginState.DENIED, interval: undefined, expectedState: "denied", expectedInterval: null },
-] as const)("usage login poll maps $expectedState", async ({ state, interval, expectedState, expectedInterval }) => {
-  const transport = new FakeRpcTransport([
-    {
-      descriptor: AuthService.method.pollUsageLogin,
-      result: create(AuthService.method.pollUsageLogin.output, {
-        outcome: {
-          case: "success",
-          value: {
-            state,
-            ...(interval === undefined ? {} : { pollIntervalSeconds: interval }),
+] as const)(
+  "usage login poll maps $expectedState",
+  async ({ state, interval, expectedState, expectedInterval }) => {
+    const transport = new FakeRpcTransport([
+      {
+        descriptor: AuthService.method.pollUsageLogin,
+        result: create(AuthService.method.pollUsageLogin.output, {
+          outcome: {
+            case: "success",
+            value: {
+              state,
+              ...(interval === undefined ? {} : { pollIntervalSeconds: interval }),
+            },
           },
-        },
-      }),
-    },
-  ]);
-  const api = new ApiClient(transport, unexpectedProjectOverflow);
-  expect(await api.pollUsageLogin("qwen_cloud", loginID)).toEqual({
-    state: expectedState,
-    pollIntervalSeconds: expectedInterval,
-  });
-  expect(transport.descriptorCalls[0]?.request).toMatchObject({
-    connectionId: "qwen_cloud",
-    loginId: loginID,
-  });
-});
+        }),
+      },
+    ]);
+    const api = new ApiClient(transport, unexpectedProjectOverflow);
+    expect(await api.pollUsageLogin("qwen_cloud", loginID)).toEqual({
+      state: expectedState,
+      pollIntervalSeconds: expectedInterval,
+    });
+    expect(transport.descriptorCalls[0]?.request).toMatchObject({
+      connectionId: "qwen_cloud",
+      loginId: loginID,
+    });
+  },
+);
 
 test("usage login errors remain structured RPC failures", async () => {
   const connectionFailure = new FakeRpcTransport([
@@ -334,9 +367,11 @@ test("usage login errors remain structured RPC failures", async () => {
       }),
     },
   ]);
-  await expect(
-    new ApiClient(connectionFailure, unexpectedProjectOverflow).startUsageLogin("plain"),
-  ).rejects.toMatchObject({
+  expect(
+    await rejected(async () =>
+      new ApiClient(connectionFailure, unexpectedProjectOverflow).startUsageLogin("plain"),
+    ),
+  ).toMatchObject({
     code: "connection_failure",
     data: {
       detail: {
@@ -360,9 +395,11 @@ test("usage login errors remain structured RPC failures", async () => {
       }),
     },
   ]);
-  await expect(
-    new ApiClient(internalFailure, unexpectedProjectOverflow).pollUsageLogin("qwen_cloud", loginID),
-  ).rejects.toMatchObject({
+  expect(
+    await rejected(async () =>
+      new ApiClient(internalFailure, unexpectedProjectOverflow).pollUsageLogin("qwen_cloud", loginID),
+    ),
+  ).toMatchObject({
     code: "internal_failure",
     message: "sign-in store unavailable",
   });
@@ -372,7 +409,8 @@ test.each([
   {
     method: AuthService.method.getStatus,
     read: async (api: ApiClient) => api.getSubscriptionBinding("9a033091-f67a-4e1d-9a6a-05caec0c03b0"),
-  },  {
+  },
+  {
     method: AuthService.method.getStatus,
     read: async (api: ApiClient) => api.getSubscriptionUsage("connection"),
   },

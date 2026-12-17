@@ -18,6 +18,9 @@ export type {
   SubscriptionBinding,
   SubscriptionUsage,
   SubscriptionWindow,
+  UsageLoginInstructions,
+  UsageLoginState,
+  UsageLoginStatus,
 } from "./subscriptionUsage";
 export { SubscriptionReadError } from "./subscriptionUsage";
 export { sessionDisplayID, sessionDisplayTitle } from "./sessionIdentity";

@@ -3,15 +3,14 @@ import { RegistryProvider, useAtomValue, useAtomSet } from "@effect/atom-react";
 import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { useEffect, type ReactNode } from "react";
-import { appI18n } from "@/i18n";
-import { createTestServices, TestAppProviders } from "@/test-support/app-services";
+import { appI18n, createTestServices, TestAppProviders } from "@/test-support/app-services";
 import { deferred } from "@/test-support/chat-runtime";
 import {
   SubscriptionReadError,
   type SubscriptionUsage,
   type SubscriptionConnection,
+  type UsageLoginStatus,
 } from "@/api";
-import type { UsageLoginStatus } from "@/api/subscriptionUsage";
 import { createSubscriptionUsageModel } from "./model";
 import { UsageContent } from "./UsageContent";
 import { useSubscriptionUsageModel } from "./useSubscriptionUsageModel";
@@ -331,9 +330,7 @@ test("UsageContent offers sign-in for sign-in-required usage and refreshes after
   const services = createTestServices([]);
   const openExternal = vi.spyOn(services.nativeBridge.links, "openExternal").mockResolvedValue(undefined);
   let reads = 0;
-  vi.spyOn(services.api, "getSubscriptionConnections").mockResolvedValue([
-    { id: "qwen", supported: true },
-  ]);
+  vi.spyOn(services.api, "getSubscriptionConnections").mockResolvedValue([{ id: "qwen", supported: true }]);
   vi.spyOn(services.api, "getSubscriptionUsage").mockImplementation(async () => {
     reads += 1;
     if (reads === 1) {

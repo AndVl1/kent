@@ -41,6 +41,8 @@ import { FakeRpcTransport, unexpectedProjectOverflow, type FakeRoute } from "../
 
 void initializeI18n();
 
+export { appI18n };
+
 export type TestLogEntry = Readonly<{
   context: Readonly<Record<string, string>>;
   level: AppLogLevel;

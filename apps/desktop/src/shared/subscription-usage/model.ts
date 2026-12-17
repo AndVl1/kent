@@ -141,18 +141,15 @@ export function createSubscriptionUsageModel({
     );
   });
   const open = Atom.fn(() => refresh(false), { concurrent: true });
-  const retry = Atom.fn<undefined>()(
-    (_, get) =>
-      Effect.gen(function* () {
-        const prerequisite = bindingObserver?.getCurrentResult() ?? catalogObserver.getCurrentResult();
-        if (prerequisite.isFetching) return;
-        const ids = get(connections);
-        if (
-          ids.some((id) => client.getQueryState(queryKeys.subscriptionUsage(id))?.fetchStatus === "fetching")
-        )
-          return;
-        yield* refresh(true);
-      }),
+  const retry = Atom.fn<undefined>()((_, get) =>
+    Effect.gen(function* () {
+      const prerequisite = bindingObserver?.getCurrentResult() ?? catalogObserver.getCurrentResult();
+      if (prerequisite.isFetching) return;
+      const ids = get(connections);
+      if (ids.some((id) => client.getQueryState(queryKeys.subscriptionUsage(id))?.fetchStatus === "fetching"))
+        return;
+      yield* refresh(true);
+    }),
   );
   const login = Atom.make<UsageLoginView>({ state: "idle" });
   let activeSignIn = false;
@@ -175,7 +172,7 @@ export function createSubscriptionUsageModel({
     return Effect.gen(function* () {
       yield* Atom.set(login, { state: "starting", connectionID });
       const started = yield* Effect.tryPromise({
-        try: () => api.startUsageLogin(connectionID),
+        try: async () => api.startUsageLogin(connectionID),
         catch: (cause) => new UsageLoginError({ cause }),
       }).pipe(Effect.result);
       if (Result.isFailure(started)) {
@@ -191,10 +188,10 @@ export function createSubscriptionUsageModel({
         expiresAt: instructions.expiresAt,
       });
       let interval = instructions.pollIntervalSeconds;
-      while (true) {
+      for (;;) {
         yield* Effect.sleep(Math.max(0, interval * 1000));
         const polled = yield* Effect.tryPromise({
-          try: () => api.pollUsageLogin(connectionID, instructions.loginID),
+          try: async () => api.pollUsageLogin(connectionID, instructions.loginID),
           catch: (cause) => new UsageLoginError({ cause }),
         }).pipe(Effect.result);
         if (Result.isFailure(polled)) {

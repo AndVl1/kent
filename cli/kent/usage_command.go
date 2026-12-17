@@ -60,29 +60,13 @@ func usageSubcommand(args []string, stdout io.Writer, stderr io.Writer) int {
 }
 
 func (c usageCommand) run(args []string, stdout io.Writer, stderr io.Writer) int {
-	if stdout == nil {
-		stdout = io.Discard
-	}
-	if stderr == nil {
-		stderr = io.Discard
-	}
-	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
-		fs := newCommandFlagSet(config.Command+" usage", stderr, usageCommandUsage)
-		fs.Usage()
-		if len(args) == 0 {
-			return 2
-		}
-		return 0
-	}
-	switch args[0] {
-	case "login":
-		return c.loginSubcommand(args[1:], stdout, stderr)
-	default:
-		fmt.Fprintf(stderr, "unknown usage command: %s\n\n", args[0])
-		fs := newCommandFlagSet(config.Command+" usage", stderr, usageCommandUsage)
-		fs.Usage()
-		return 2
-	}
+	return dispatchCommandGroup(args, stdout, stderr, commandGroup{
+		path:  "usage",
+		usage: usageCommandUsage,
+		routes: map[string]commandHandler{
+			"login": c.loginSubcommand,
+		},
+	})
 }
 
 func (c usageCommand) loginSubcommand(args []string, stdout io.Writer, stderr io.Writer) int {

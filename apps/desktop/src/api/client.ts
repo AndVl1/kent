@@ -122,7 +122,7 @@ export class ApiClient implements ApiService {
   getSubscriptionConnections = async () => subscriptionUsage.getSubscriptionConnections(this.#transport);
   getSubscriptionBinding = async (sessionID: string) =>
     subscriptionUsage.getSubscriptionBinding(this.#transport, sessionID);
-getSubscriptionUsage = async (connectionID: string) =>
+  getSubscriptionUsage = async (connectionID: string) =>
     subscriptionUsage.getSubscriptionUsage(this.#transport, connectionID);
   startUsageLogin = async (connectionID: string) =>
     subscriptionUsage.startUsageLogin(this.#transport, connectionID);

@@ -450,32 +450,25 @@ func qwenDerivedCLIAccessToken(payload qwenAPIEnvelope, accessToken string) (str
 
 func qwenUsageSignInFailure(err error) *authpb.SubscriptionFacts {
 	classification := authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED
-	return &authpb.SubscriptionFacts{
-		Applicable:            true,
-		Failure:               authStatusFailure(err),
-		FailureClassification: &classification,
-		QuotaSource:           textutil.Value(authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD),
-	}
+	return subscriptionFailureFacts(
+		err,
+		authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD,
+		&classification,
+	)
 }
 
 func qwenUsageFailure(err error) *authpb.SubscriptionFacts {
-	facts := &authpb.SubscriptionFacts{
-		Applicable:  true,
-		Failure:     authStatusFailure(err),
-		QuotaSource: textutil.Value(authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD),
-	}
 	if errors.Is(err, errQwenUsageSignInRequired) || errors.Is(err, auth.ErrUsageSignInRequired) {
-		classification := authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED
-		facts.FailureClassification = &classification
-		return facts
+		return qwenUsageSignInFailure(err)
 	}
-	var responseError *statusHTTPError
-	if errors.As(err, &responseError) {
-		switch responseError.statusCode {
-		case http.StatusUnauthorized, http.StatusForbidden:
-			classification := authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED
-			facts.FailureClassification = &classification
-		}
-	}
-	return facts
+	return subscriptionFailureFacts(
+		err,
+		authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD,
+		httpStatusFailureClassification(
+			err,
+			authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED,
+			http.StatusUnauthorized,
+			http.StatusForbidden,
+		),
+	)
 }

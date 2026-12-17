@@ -198,20 +198,47 @@ func grokSubscriptionStatus(ctx context.Context, credential auth.OAuthMethod) *a
 }
 
 func grokSubscriptionFailure(err error) *authpb.SubscriptionFacts {
-	facts := &authpb.SubscriptionFacts{
-		Applicable:  true,
-		Failure:     authStatusFailure(err),
-		QuotaSource: textutil.Value(authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_GROK),
+	return subscriptionFailureFacts(
+		err,
+		authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_GROK,
+		httpStatusFailureClassification(
+			err,
+			authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD,
+			http.StatusNotFound,
+			http.StatusForbidden,
+			http.StatusUnauthorized,
+		),
+	)
+}
+
+func subscriptionFailureFacts(
+	err error,
+	quotaSource authpb.SubscriptionQuotaSource,
+	classification *authpb.SubscriptionFailureClassification,
+) *authpb.SubscriptionFacts {
+	return &authpb.SubscriptionFacts{
+		Applicable:            true,
+		Failure:               authStatusFailure(err),
+		FailureClassification: classification,
+		QuotaSource:           textutil.Value(quotaSource),
 	}
+}
+
+func httpStatusFailureClassification(
+	err error,
+	classification authpb.SubscriptionFailureClassification,
+	statuses ...int,
+) *authpb.SubscriptionFailureClassification {
 	var responseError *statusHTTPError
-	if errors.As(err, &responseError) {
-		switch responseError.statusCode {
-		case http.StatusNotFound, http.StatusForbidden, http.StatusUnauthorized:
-			classification := authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_UNAVAILABLE_FOR_SIGN_IN_METHOD
-			facts.FailureClassification = &classification
+	if !errors.As(err, &responseError) {
+		return nil
+	}
+	for _, status := range statuses {
+		if responseError.statusCode == status {
+			return &classification
 		}
 	}
-	return facts
+	return nil
 }
 
 type usagePayload struct {

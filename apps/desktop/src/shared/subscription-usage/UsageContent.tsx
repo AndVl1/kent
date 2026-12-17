@@ -7,12 +7,7 @@ import * as Clock from "effect/Clock";
 import { RotateCw } from "lucide-react";
 import { AnimatePresence } from "motion/react";
 import { useTranslation } from "react-i18next";
-import {
-  SubscriptionReadError,
-  errorMessage,
-  type SubscriptionUsage,
-  type SubscriptionWindow,
-} from "@/api";
+import { SubscriptionReadError, errorMessage, type SubscriptionUsage, type SubscriptionWindow } from "@/api";
 import { formatDuration } from "@/app-facade";
 import {
   AnimatedChipSummary,
@@ -103,8 +98,7 @@ function ConnectionUsage({
   signIn: (connectionID: string) => void;
 }>) {
   const signInRequired =
-    row.error instanceof SubscriptionReadError &&
-    row.error.classification === "usage_sign_in_required";
+    row.error instanceof SubscriptionReadError && row.error.classification === "usage_sign_in_required";
   return (
     <AnimatedReveal>
       <AnimatedSize contentClassName="subscription-usage-connection">
@@ -151,13 +145,7 @@ function UsageSignIn({
   const anySigningIn = login.state === "starting" || login.state === "pending";
   return (
     <div className="flex flex-wrap items-center justify-between gap-[var(--space-2)]">
-      {rowLogin?.state === "pending" && <span>{t("subscriptionUsage.signInPending")}</span>}
-      {rowLogin?.state === "complete" && <span>{t("subscriptionUsage.signInComplete")}</span>}
-      {rowLogin?.state === "expired" && <span>{t("subscriptionUsage.signInExpired")}</span>}
-      {rowLogin?.state === "denied" && <span>{t("subscriptionUsage.signInDenied")}</span>}
-      {rowLogin?.state === "failed" && (
-        <span className="subscription-usage-error">{t("subscriptionUsage.signInFailed")}</span>
-      )}
+      <UsageSignInStatus login={rowLogin} />
       <Button
         variant="primary-outline"
         loading={signingIn}
@@ -170,6 +158,26 @@ function UsageSignIn({
       </Button>
     </div>
   );
+}
+
+function UsageSignInStatus({ login }: Readonly<{ login: UsageLoginView | null }>) {
+  const { t } = useTranslation();
+  if (login === null) return null;
+  switch (login.state) {
+    case "pending":
+      return <span>{t("subscriptionUsage.signInPending")}</span>;
+    case "complete":
+      return <span>{t("subscriptionUsage.signInComplete")}</span>;
+    case "expired":
+      return <span>{t("subscriptionUsage.signInExpired")}</span>;
+    case "denied":
+      return <span>{t("subscriptionUsage.signInDenied")}</span>;
+    case "failed":
+      return <span className="subscription-usage-error">{t("subscriptionUsage.signInFailed")}</span>;
+    case "idle":
+    case "starting":
+      return null;
+  }
 }
 
 function UsageWindows({ usage }: Readonly<{ usage: SubscriptionUsage }>) {

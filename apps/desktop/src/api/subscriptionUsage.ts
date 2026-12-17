@@ -1,7 +1,8 @@
 export type SubscriptionConnection = Readonly<{ id: string; supported: boolean }>;
 export type SubscriptionBinding = Readonly<{ connectionID: string; supported: boolean }>;
 export type SubscriptionUsageSource = "chatgpt" | "grok" | "opencode-go" | "qwen-cloud";
-export type SubscriptionReadErrorClassification = "usage_sign_in_required";export type SubscriptionWindow = Readonly<{
+export type SubscriptionReadErrorClassification = "usage_sign_in_required";
+export type SubscriptionWindow = Readonly<{
   bucket: "default" | "additional";
   durationSeconds: number;
   usedPercent: number;

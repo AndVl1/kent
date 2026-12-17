@@ -62,7 +62,8 @@ type AuthReadOutcome =
   | StartUsageLoginResult["outcome"]
   | PollUsageLoginResult["outcome"];
 
-function throwAuthReadFailure(method: DescMethod, outcome: AuthReadOutcome): void {  if (outcome.case !== "error" || outcome.value.detail.case !== "internalFailure") return;
+function throwAuthReadFailure(method: DescMethod, outcome: AuthReadOutcome): void {
+  if (outcome.case !== "error" || outcome.value.detail.case !== "internalFailure") return;
   const error = protobufRpcError(method, outcome.value);
   throw new RpcError({
     code: error.code,
@@ -78,11 +79,11 @@ function binding(value: Status): SubscriptionBinding | null {
   if (resolution?.resolution.case !== "known") {
     throw new SubscriptionReadError("Session connection is unavailable.", "binding");
   }
-const facts = resolution.resolution.value;
+  const facts = resolution.resolution.value;
   const result = {
     connectionID: facts.connectionId,
     supported: facts.method === AuthMethod.OAUTH || hasUsageSource(facts.usage),
-  };  // Unsupported credentials can also carry partial failures; omit them first.
+  }; // Unsupported credentials can also carry partial failures; omit them first.
   if (!result.supported) return result;
   if (resolution.partialFailure !== undefined)
     throw new SubscriptionReadError(resolution.partialFailure.cause, "auth", { binding: result });
@@ -116,21 +117,22 @@ export async function getSubscriptionUsage(
   connectionID: string,
 ): Promise<SubscriptionUsage | null> {
   const value = await status(transport, { provider: { connectionId: connectionID } });
-  const subscription = value.subscription;  if (
+  const subscription = value.subscription;
+  if (
     subscription.failureClassification === SubscriptionFailureClassification.UNAVAILABLE_FOR_SIGN_IN_METHOD ||
     binding(value)?.supported !== true
   )
     return null;
-const source = usageSource(subscription.quotaSource);
+  const source = usageSource(subscription.quotaSource);
   if (subscription.failure !== undefined)
     throw new SubscriptionReadError(subscription.failure.cause, "quota", {
       source,
       classification:
-        subscription.failureClassification ===
-        SubscriptionFailureClassification.USAGE_SIGN_IN_REQUIRED
+        subscription.failureClassification === SubscriptionFailureClassification.USAGE_SIGN_IN_REQUIRED
           ? "usage_sign_in_required"
           : null,
-    });  if (!subscription.applicable) return null;
+    });
+  if (!subscription.applicable) return null;
   return {
     plan: subscription.plan ?? null,
     source,
@@ -142,7 +144,7 @@ const source = usageSource(subscription.quotaSource);
       limitName: window.limitName ?? null,
       meteredFeature: window.meteredFeature ?? null,
       contributions:
-window.grokContributions === undefined
+        window.grokContributions === undefined
           ? null
           : {
               build: window.grokContributions.buildUsedPercent ?? null,
@@ -157,10 +159,7 @@ export async function startUsageLogin(
   connectionID: string,
 ): Promise<UsageLoginInstructions> {
   const method = AuthService.method.startUsageLogin;
-  const result = await transport.callDescriptor(
-    method,
-    create(method.input, { connectionId: connectionID }),
-  );
+  const result = await transport.callDescriptor(method, create(method.input, { connectionId: connectionID }));
   throwAuthReadFailure(method, result.outcome);
   const instructions = requireUnarySuccess(method, result);
   return {
@@ -186,8 +185,7 @@ export async function pollUsageLogin(
   const status = requireUnarySuccess(method, result);
   return {
     state: usageLoginState(status.state),
-    pollIntervalSeconds:
-      status.pollIntervalSeconds === undefined ? null : Number(status.pollIntervalSeconds),
+    pollIntervalSeconds: status.pollIntervalSeconds === undefined ? null : Number(status.pollIntervalSeconds),
   };
 }
 
