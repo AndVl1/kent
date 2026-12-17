@@ -2,9 +2,13 @@ package config
 
 import (
 	"fmt"
+	"maps"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 type ConnectionID string
@@ -92,11 +96,18 @@ const (
 	DefaultDeepSeekResponsesEndpoint                    = "https://api.deepseek.com"
 )
 
+type ConnectionUsage string
+
+const (
+	ConnectionUsageOpenCodeGo ConnectionUsage = "opencode-go"
+)
 type ProviderConnection struct {
 	Protocol            ConnectionProtocol
 	Endpoint            *string
 	EnvironmentVariable *string
 	SpeechToTextModel   *string
+	Headers             map[string]string
+	Usage               *ConnectionUsage
 	Capabilities        ProviderCapabilitiesOverride
 }
 
@@ -176,7 +187,65 @@ func (c ProviderConnection) Validate() error {
 	default:
 		return fmt.Errorf("unsupported connection protocol %q", c.Protocol)
 	}
+	if c.Headers != nil {
+		if _, err := normalizeConnectionHeaders(c.Headers); err != nil {
+			return err
+		}
+	}
+	if c.Usage != nil {
+switch *c.Usage {
+		case ConnectionUsageOpenCodeGo:			if c.Protocol != ConnectionResponses || c.EnvironmentVariable == nil || strings.TrimSpace(*c.EnvironmentVariable) == "" {
+				return fmt.Errorf("connection usage %q requires an API-key Responses connection with an environment variable", *c.Usage)
+			}
+		default:
+			return fmt.Errorf("unsupported connection usage %q", *c.Usage)
+		}
+	}
 	return nil
+}
+
+func normalizeConnectionHeaders(headers map[string]string) (map[string]string, error) {
+	if headers == nil {
+		return nil, nil
+	}
+	if len(headers) == 0 {
+		return nil, fmt.Errorf("connection headers cannot be empty; omit headers when no custom headers are configured")
+	}
+	normalized := make(map[string]string, len(headers))
+	for _, name := range slices.Sorted(maps.Keys(headers)) {
+		canonical, err := validateConnectionHeader(name, headers[name])
+		if err != nil {
+			return nil, err
+		}
+		if _, duplicate := normalized[canonical]; duplicate {
+			return nil, fmt.Errorf("connection header %q is configured more than once", canonical)
+		}
+		normalized[canonical] = headers[name]
+	}
+	return normalized, nil
+}
+
+func validateConnectionHeader(name string, value string) (string, error) {
+	if !httpguts.ValidHeaderFieldName(name) {
+		return "", fmt.Errorf("connection header name %q is invalid", name)
+	}
+	canonical := http.CanonicalHeaderKey(name)
+	if isReservedConnectionHeader(canonical) {
+		return "", fmt.Errorf("connection header %q is reserved and cannot be configured", canonical)
+	}
+	if !httpguts.ValidHeaderFieldValue(value) {
+		return "", fmt.Errorf("connection header %q has an invalid value", canonical)
+	}
+	return canonical, nil
+}
+
+func isReservedConnectionHeader(canonical string) bool {
+	switch canonical {
+	case "Connection", "Keep-Alive", "Proxy-Authenticate", "Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade", "Host", "Content-Length", "Authorization", "User-Agent":
+		return true
+	default:
+		return false
+	}
 }
 
 // NormalizeDeepSeekBase returns the non-empty absolute DeepSeek base.
@@ -294,9 +363,10 @@ func (connectionsSetting) applyDefault(state *settingsState) {
 
 func (connectionsSetting) registerFileKeys(tree *fileKeyTree) {
 	template := newFileKeyTree()
-	for _, key := range []string{"protocol", "endpoint", "environment_variable", "speech_to_text_model"} {
+	for _, key := range []string{"protocol", "endpoint", "environment_variable", "speech_to_text_model", "usage"} {
 		template.allowPath([]string{key})
 	}
+	template.allowDynamicChildren([]string{"headers"}, func(key string) bool { return key != "" }, newFileKeyTree())
 	for _, key := range providerCapabilityKeys {
 		template.allowPath(strings.Split(key, "."))
 	}
@@ -334,6 +404,18 @@ func (connectionsSetting) applyFile(raw settingsFile, file SourceFile, state *se
 				*field.to = &value
 			}
 		}
+		usage, present, err := lookupFileStringAllowEmpty(definition, []string{"usage"})
+		if err != nil {
+			return fmt.Errorf("connections.%s: %w", name, err)
+		}
+		if present {
+			declaredUsage := ConnectionUsage(usage)
+			connection.Usage = &declaredUsage
+		}
+		connection.Headers, err = readConnectionHeaders(definition)
+		if err != nil {
+			return fmt.Errorf("connections.%s: %w", name, err)
+		}
 		connection.Capabilities, err = readConnectionCapabilities(definition)
 		if err != nil {
 			return fmt.Errorf("connections.%s: %w", name, err)
@@ -353,6 +435,25 @@ func (connectionsSetting) applyFile(raw settingsFile, file SourceFile, state *se
 		sources[key] = fileOrigin(key, file)
 	}
 	return nil
+}
+
+func readConnectionHeaders(definition settingsFile) (map[string]string, error) {
+	table, present, err := lookupFileTable(definition, []string{"headers"})
+	if err != nil || !present {
+		return nil, err
+	}
+	if len(table) == 0 {
+		return nil, fmt.Errorf("headers cannot be empty; omit headers when no custom headers are configured")
+	}
+	raw := make(map[string]string, len(table))
+	for _, name := range slices.Sorted(maps.Keys(table)) {
+		value, ok := table[name].(string)
+		if !ok {
+			return nil, fmt.Errorf("header %q must have a string value", name)
+		}
+		raw[name] = value
+	}
+	return normalizeConnectionHeaders(raw)
 }
 
 func readConnectionCapabilities(definition settingsFile) (ProviderCapabilitiesOverride, error) {

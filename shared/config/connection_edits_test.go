@@ -386,3 +386,44 @@ model = 'gpt-4o'
 		t.Fatalf("unrelated settings changed: model=%q shell=%+v", app.Settings.Model, app.Settings.Shell)
 	}
 }
+
+func TestAddProviderConnectionPreservesHeadersAndUsageAcrossEdits(t *testing.T) {
+	_, workspace, path := newConfigTestFile(t)
+	writeConfigTestFile(t, path, "model = \"gpt-4o\"\n")
+
+	endpoint := "https://opencode.ai/inference/go/openai/v1"
+	environmentVariable := "OPENCODE_API_KEY"
+	usage := ConnectionUsageOpenCodeGo
+	definition := ProviderConnection{
+		Protocol:            ConnectionResponses,
+		Endpoint:            &endpoint,
+		EnvironmentVariable: &environmentVariable,
+		Headers:             map[string]string{"x-opencode-session": "stable-session"},
+		Usage:               &usage,
+	}
+	if err := AddProviderConnection(path, "opencode-go", definition); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetProviderConnectionEnvironment(path, "opencode-go", "OPENCODE_API_KEY_ROTATED"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SetDefaultProviderConnection(path, "opencode-go"); err != nil {
+		t.Fatal(err)
+	}
+
+	app := loadConfigTestApp(t, workspace, LoadOptions{})
+	connection, err := app.Settings.SelectedConnection()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if connection.Protocol != ConnectionResponses || connection.Endpoint == nil || *connection.Endpoint != endpoint ||
+		connection.EnvironmentVariable == nil || *connection.EnvironmentVariable != "OPENCODE_API_KEY_ROTATED" {
+		t.Fatalf("edited connection = %+v", connection)
+	}
+	if !reflect.DeepEqual(connection.Headers, map[string]string{"X-Opencode-Session": "stable-session"}) {
+		t.Fatalf("preserved headers = %#v", connection.Headers)
+	}
+	if connection.Usage == nil || *connection.Usage != ConnectionUsageOpenCodeGo {
+		t.Fatalf("preserved usage = %v", connection.Usage)
+	}
+}

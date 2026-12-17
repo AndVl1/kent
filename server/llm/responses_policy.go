@@ -36,7 +36,7 @@ func (openAIResponsesPolicy) usage(raw responses.ResponseUsage, window int) (Usa
 }
 
 func (openAIResponsesPolicy) compact(ctx context.Context, transport *HTTPTransport, request ResponsesRequest, preparation responsesDispatchPreparation, windowTokens int) (ResponsesCompactionResponse, error) {
-	return transport.compactResponsesTriggerV2(ctx, request, preparation.authHeader, preparation.mode, preparation.variant, preparation.providerCaps, windowTokens, preparation.projection)
+	return transport.compactResponsesTriggerV2(ctx, request, preparation, windowTokens)
 }
 
 func (openAIResponsesPolicy) reasoningDelta(entry ReasoningEntry) ReasoningSummaryDelta {

@@ -38,6 +38,29 @@ var connectionProtocolValues = map[authpb.ConnectionProtocol]config.ConnectionPr
 	authpb.ConnectionProtocol_CONNECTION_PROTOCOL_DEEPSEEK_API_KEY: config.ConnectionDeepSeekAPIKey,
 }
 
+var connectionUsageValues = map[authpb.ConnectionUsage]config.ConnectionUsage{
+	authpb.ConnectionUsage_CONNECTION_USAGE_OPENCODE_GO: config.ConnectionUsageOpenCodeGo,
+}
+func connectionUsageToProto(usage config.ConnectionUsage) (authpb.ConnectionUsage, bool) {
+	for wire, native := range connectionUsageValues {
+		if native == usage {
+			return wire, true
+		}
+	}
+	return authpb.ConnectionUsage_CONNECTION_USAGE_UNSPECIFIED, false
+}
+
+func connectionUsageFromProto(value *authpb.ConnectionUsage) (*config.ConnectionUsage, error) {
+	if value == nil {
+		return nil, nil
+	}
+	native, ok := connectionUsageValues[*value]
+	if !ok {
+		return nil, fmt.Errorf("unsupported connection usage %d", *value)
+	}
+	return &native, nil
+}
+
 func ConnectionToProto(id config.ConnectionID, definition config.ProviderConnection) *authpb.ConnectionDefinition {
 	var protocol authpb.ConnectionProtocol
 	for wire, native := range connectionProtocolValues {
@@ -49,6 +72,11 @@ func ConnectionToProto(id config.ConnectionID, definition config.ProviderConnect
 	result := &authpb.ConnectionDefinition{Id: string(id), Protocol: protocol, Endpoint: definition.Endpoint, EnvironmentVariable: definition.EnvironmentVariable, SpeechToTextModel: definition.SpeechToTextModel}
 	if definition.Capabilities != (config.ProviderCapabilitiesOverride{}) {
 		result.Capabilities = providerCapabilitiesToProto(definition.Capabilities)
+	}
+	if definition.Usage != nil {
+		if usage, ok := connectionUsageToProto(*definition.Usage); ok {
+			result.Usage = &usage
+		}
 	}
 	return result
 }
@@ -72,6 +100,11 @@ func ConnectionFromProto(value *authpb.ConnectionDefinition) (config.ConnectionI
 	if value.Capabilities != nil {
 		definition.Capabilities = providerCapabilitiesFromProto(value.Capabilities)
 	}
+	usage, err := connectionUsageFromProto(value.Usage)
+	if err != nil {
+		return "", config.ProviderConnection{}, err
+	}
+	definition.Usage = usage
 	return id, definition, nil
 }
 
