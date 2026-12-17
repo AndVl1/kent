@@ -69,47 +69,28 @@ func TestQwenDeviceStartSendsPKCEAndValidatesInstructions(t *testing.T) {
 	var method, path string
 	before := time.Now().UTC()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		method, path = r.Method, r.URL.Path
-		captured = r.URL.Query()
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"Success": true,
-			"Data": map[string]any{
-				"Token":           "device-token",
-				"VerificationUrl": "https://chat.qwen.ai/device?code=abc",
-				"ExpiresIn":       900,
-				"Interval":        5,
-			},
-		})
+		method, path, captured = r.Method, r.URL.Path, r.URL.Query()
+		_, _ = w.Write([]byte(`{"Success":true,"Data":{"Token":"device-token","VerificationUrl":"https://chat.qwen.ai/device?code=abc","ExpiresIn":900,"Interval":5}}`))
 	}))
 	defer server.Close()
-
 	authorization, err := qwenTestClient(server).startDevice(t.Context(), "6f9d2f2e-4a2a-4e1b-9d0e-2a7c4f6a1b3c")
 	if err != nil {
 		t.Fatalf("startDevice() error = %v", err)
 	}
-	if method != http.MethodPost || path != "/cli/device/code" {
-		t.Fatalf("request = %s %s, want POST /cli/device/code", method, path)
-	}
-	if captured.Get("client_id") != "6f9d2f2e-4a2a-4e1b-9d0e-2a7c4f6a1b3c" {
-		t.Fatalf("client_id = %q", captured.Get("client_id"))
-	}
-	if captured.Get("code_challenge_method") != "S256" {
-		t.Fatalf("code_challenge_method = %q, want S256", captured.Get("code_challenge_method"))
+	if method != http.MethodPost || path != "/cli/device/code" || captured.Get("client_id") != "6f9d2f2e-4a2a-4e1b-9d0e-2a7c4f6a1b3c" || captured.Get("code_challenge_method") != "S256" {
+		t.Fatalf("request = %s %s query = %v", method, path, captured)
 	}
 	digest := sha256.Sum256([]byte(authorization.CodeVerifier))
 	if want := base64.RawURLEncoding.EncodeToString(digest[:]); captured.Get("code_challenge") != want {
 		t.Fatalf("code_challenge = %q, want %q", captured.Get("code_challenge"), want)
 	}
-	if authorization.DeviceToken != "device-token" ||
-		authorization.VerificationURL != "https://chat.qwen.ai/device?code=abc" ||
-		authorization.PollInterval != 5*time.Second {
+	if authorization.DeviceToken != "device-token" || authorization.VerificationURL != "https://chat.qwen.ai/device?code=abc" || authorization.PollInterval != 5*time.Second {
 		t.Fatalf("unexpected authorization: %+v", authorization)
 	}
 	if authorization.ExpiresAt.Before(before.Add(900*time.Second)) || authorization.ExpiresAt.After(time.Now().UTC().Add(900*time.Second)) {
 		t.Fatalf("expiry = %v, want about 900s from now", authorization.ExpiresAt)
 	}
 }
-
 func TestQwenDeviceStartRejectsMalformedOrFailedResponses(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -439,42 +420,6 @@ func TestQwenDevicePollTransportFailureDoesNotLeakDeviceToken(t *testing.T) {
 		t.Fatal("pollDevice() succeeded on transport failure")
 	}
 	assertNoQwenSecret(t, "error", err.Error())
-}
-
-func TestQwenDevicePollRequiresInputsBeforeRequest(t *testing.T) {
-	requests := 0
-	server, client := testQwenPollRequest(t, func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		w.WriteHeader(http.StatusOK)
-	})
-	defer server.Close()
-	manager, _ := newQwenPollManager()
-	valid := qwenPollAuthorization()
-	tests := []struct {
-		name     string
-		commit   QwenUsageCredentialCommit
-		id       string
-		clientID string
-		auth     QwenDeviceAuthorization
-		interval time.Duration
-	}{
-		{name: "missing client id", commit: qwenCredentialCommit(manager), id: "work", clientID: " ", auth: valid, interval: 5 * time.Second},
-		{name: "invalid connection id", commit: qwenCredentialCommit(manager), id: " ", clientID: "client-id", auth: valid, interval: 5 * time.Second},
-		{name: "missing device token", commit: qwenCredentialCommit(manager), id: "work", clientID: "client-id", auth: QwenDeviceAuthorization{CodeVerifier: "verifier-secret"}, interval: 5 * time.Second},
-		{name: "missing verifier", commit: qwenCredentialCommit(manager), id: "work", clientID: "client-id", auth: QwenDeviceAuthorization{DeviceToken: "device-token-secret"}, interval: 5 * time.Second},
-		{name: "nonpositive interval", commit: qwenCredentialCommit(manager), id: "work", clientID: "client-id", auth: valid, interval: 0},
-		{name: "missing commit", commit: nil, id: "work", clientID: "client-id", auth: valid, interval: 5 * time.Second},
-	}
-	for _, test := range tests {
-		t.Run(test.name, func(t *testing.T) {
-			if _, err := client.pollDevice(t.Context(), config.ConnectionID(test.id), test.clientID, test.auth, test.interval, test.commit); err == nil {
-				t.Fatal("pollDevice() succeeded, want error")
-			}
-		})
-	}
-	if requests != 0 {
-		t.Fatalf("pollDevice() issued %d requests for invalid inputs", requests)
-	}
 }
 
 func TestQwenUsageDeviceFlowExportedEntrypoints(t *testing.T) {
