@@ -96,7 +96,7 @@ func (s *StatusService) GetStatus(ctx context.Context, req *authpb.GetStatusRequ
 	return &authpb.Status{
 		Resolution: resolution,
 		Subscription: subscriptionStatus(
-			ctx, snapshot, s.connections.apiKey, req.SkipSubscriptionUsage,
+			ctx, s.connections.manager, snapshot, s.connections.apiKey, req.SkipSubscriptionUsage,
 		),
 	}, nil
 }
@@ -128,6 +128,7 @@ func statusConnectionUsage(usage *config.ConnectionUsage) (*authpb.ConnectionUsa
 
 func subscriptionStatus(
 	ctx context.Context,
+	manager *auth.Manager,
 	snapshot connectionSnapshot,
 	resolveAPIKey statusAPIKeyResolver,
 	skipUsage bool,
@@ -136,8 +137,13 @@ func subscriptionStatus(
 		return &authpb.SubscriptionFacts{}
 	}
 	definition := snapshot.connection.Definition
-	if definition.Usage != nil && *definition.Usage == config.ConnectionUsageOpenCodeGo {
-		return openCodeGoSubscriptionFacts(ctx, snapshot, resolveAPIKey)
+	if definition.Usage != nil {
+		switch *definition.Usage {
+		case config.ConnectionUsageOpenCodeGo:
+			return openCodeGoSubscriptionFacts(ctx, snapshot, resolveAPIKey)
+		case config.ConnectionUsageQwenCloud:
+			return qwenSubscriptionFacts(ctx, manager, snapshot.connection.ID)
+		}
 	}
 	credential := snapshot.oauth
 	if credential == nil {
