@@ -689,6 +689,226 @@ func TestOpenCodeGoStatusRespectsSkipSubscriptionUsage(t *testing.T) {
 	}
 }
 
+const (
+	qwenUsageAccessTokenForTest  = "qwen-usage-access-secret"
+	qwenUsageDerivedTokenForTest = "qwen-usage-derived-secret"
+)
+
+func qwenUsageCredentialManager(t *testing.T, credential *auth.UsageCredential) *auth.Manager {
+	t.Helper()
+	manager := auth.NewManager(auth.NewMemoryStore(auth.EmptyState()), nil)
+	if credential != nil {
+		if err := manager.SaveUsageCredential(t.Context(), "qwen", *credential); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return manager
+}
+
+func assertQwenUsageFailure(
+	t *testing.T,
+	facts *authpb.SubscriptionFacts,
+	classification authpb.SubscriptionFailureClassification,
+) {
+	t.Helper()
+	if facts == nil || !facts.GetApplicable() ||
+		facts.GetQuotaSource() != authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD ||
+		facts.GetFailure() == nil || facts.GetFailure().GetCause() == "" ||
+		facts.GetFailureClassification() != classification ||
+		len(facts.GetWindows()) != 0 || facts.Plan != nil {
+		t.Fatalf("Qwen usage failure facts = %+v, want classification %s", facts, classification)
+	}
+	if strings.Contains(facts.GetFailure().GetCause(), qwenUsageAccessTokenForTest) ||
+		strings.Contains(facts.GetFailure().GetCause(), qwenUsageDerivedTokenForTest) {
+		t.Fatalf("Qwen usage failure leaked a credential: %s", facts.GetFailure().GetCause())
+	}
+}
+
+func TestQwenUsageMissingOrExpiredCredentialRequiresSignInWithoutHTTP(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		credential *auth.UsageCredential
+	}{
+		{name: "missing"},
+		{name: "expired", credential: &auth.UsageCredential{
+			AccessToken: qwenUsageAccessTokenForTest,
+			ExpiresAt:   time.Now().UTC().Add(-time.Minute),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := qwenUsageCredentialManager(t, tc.credential)
+			requests := 0
+			withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+				requests++
+				return nil, errors.New("unexpected HTTP request")
+			})
+			token, failure := qwenUsageCLIAccessToken(t.Context(), manager, "qwen")
+			if token != "" {
+				t.Fatalf("Qwen usage derived token = %q, want empty", token)
+			}
+			assertQwenUsageFailure(
+				t, failure,
+				authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED,
+			)
+			if requests != 0 {
+				t.Fatalf("Qwen usage credential gate made %d HTTP requests", requests)
+			}
+		})
+	}
+}
+
+func TestQwenUsageDerivesCLIAccessTokenWithRequestShape(t *testing.T) {
+	manager := qwenUsageCredentialManager(t, &auth.UsageCredential{
+		AccessToken: qwenUsageAccessTokenForTest,
+		ExpiresAt:   time.Now().UTC().Add(time.Hour),
+	})
+	var method, requestURL, authorization, contentType, userAgent string
+	var requestBody []byte
+	withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+		method = request.Method
+		requestURL = request.URL.String()
+		authorization = request.Header.Get("Authorization")
+		contentType = request.Header.Get("Content-Type")
+		userAgent = request.Header.Get("User-Agent")
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		requestBody = body
+		return statusJSONResponse(http.StatusOK,
+			`{"code":"200","successResponse":true,"data":{"cliAccessToken":"`+qwenUsageDerivedTokenForTest+`"}}`,
+			request), nil
+	})
+	token, failure := qwenUsageCLIAccessToken(t.Context(), manager, "qwen")
+	if failure != nil {
+		t.Fatalf("Qwen usage derived token failure = %+v", failure)
+	}
+	if token != qwenUsageDerivedTokenForTest {
+		t.Fatalf("Qwen usage derived token = %q", token)
+	}
+	if method != http.MethodPost || requestURL != "https://cli.qwencloud.com/data/v2/api.json" ||
+		authorization != "Bearer "+qwenUsageAccessTokenForTest ||
+		contentType != "application/json" || userAgent != "kent/dev" {
+		t.Fatalf("Qwen usage request = %s %s authorization %q content-type %q user-agent %q",
+			method, requestURL, authorization, contentType, userAgent)
+	}
+	var raw map[string]json.RawMessage
+	if err := json.Unmarshal(requestBody, &raw); err != nil {
+		t.Fatalf("decode Qwen usage request body: %v", err)
+	}
+	if len(raw) != 5 {
+		t.Fatalf("Qwen usage request body fields = %v", raw)
+	}
+	var decoded struct {
+		Product string                     `json:"product"`
+		Action  string                     `json:"action"`
+		Version string                     `json:"version"`
+		Region  string                     `json:"region"`
+		Params  map[string]json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(requestBody, &decoded); err != nil {
+		t.Fatalf("decode Qwen usage request body: %v", err)
+	}
+	if decoded.Product != "ModelStudioRegional" || decoded.Action != "GenerateCLIAccessToken" ||
+		decoded.Version != "2026-02-10" || decoded.Region != "ap-southeast-1" ||
+		decoded.Params == nil || len(decoded.Params) != 0 {
+		t.Fatalf("Qwen usage request body = %+v", decoded)
+	}
+}
+
+func TestQwenUsageDerivedTokenValidationFailures(t *testing.T) {
+	derivedBody := func(token string) string {
+		return `{"code":"200","successResponse":true,"data":{"cliAccessToken":` + fmt.Sprintf("%q", token) + `}}`
+	}
+	for _, tc := range []struct {
+		name           string
+		statusCode     int
+		body           string
+		classification authpb.SubscriptionFailureClassification
+	}{
+		{
+			name: "outer code not 200",
+			body: `{"code":"400","successResponse":true,"data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`,
+		},
+		{
+			name: "missing outer code",
+			body: `{"successResponse":true,"data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`,
+		},
+		{
+			name: "success response false",
+			body: `{"code":"200","successResponse":false,"data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`,
+		},
+		{
+			name: "missing success response",
+			body: `{"code":"200","data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`,
+		},
+		{
+			name: "missing data",
+			body: `{"code":"200","successResponse":true}`,
+		},
+		{
+			name: "null data",
+			body: `{"code":"200","successResponse":true,"data":null}`,
+		},
+		{
+			name: "missing cli access token",
+			body: `{"code":"200","successResponse":true,"data":{}}`,
+		},
+		{
+			name: "empty cli access token",
+			body: derivedBody(""),
+		},
+		{
+			name: "whitespace cli access token",
+			body: derivedBody("derived token with spaces"),
+		},
+		{
+			name: "same as access token",
+			body: derivedBody(qwenUsageAccessTokenForTest),
+		},
+		{
+			name: "malformed JSON",
+			body: `{`,
+		},
+		{
+			name:           "unauthorized",
+			statusCode:     http.StatusUnauthorized,
+			body:           `{"error":"unauthorized"}`,
+			classification: authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED,
+		},
+		{
+			name:           "forbidden",
+			statusCode:     http.StatusForbidden,
+			body:           `{"error":"forbidden"}`,
+			classification: authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED,
+		},
+		{
+			name:       "server error",
+			statusCode: http.StatusInternalServerError,
+			body:       `{"error":"upstream failure"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusCode := tc.statusCode
+			if statusCode == 0 {
+				statusCode = http.StatusOK
+			}
+			manager := qwenUsageCredentialManager(t, &auth.UsageCredential{
+				AccessToken: qwenUsageAccessTokenForTest,
+				ExpiresAt:   time.Now().UTC().Add(time.Hour),
+			})
+			withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+				return statusJSONResponse(statusCode, tc.body, request), nil
+			})
+			token, failure := qwenUsageCLIAccessToken(t.Context(), manager, "qwen")
+			if token != "" {
+				t.Fatalf("Qwen usage derived token = %q, want empty", token)
+			}
+			assertQwenUsageFailure(t, failure, tc.classification)
+		})
+	}
+}
+
 func TestStatusFactsOmitUsageForConnectionsWithoutUsage(t *testing.T) {
 	service := NewStatusService(authServiceResolver(t, nil, func(string) (string, bool) { return "key", true }), nil)
 	status, err := service.GetStatus(t.Context(), &authpb.GetStatusRequest{
