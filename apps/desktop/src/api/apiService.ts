@@ -93,7 +93,13 @@ import type { TaskSearchInput, TaskSearchResponse } from "./taskSearch";
 import type { ChatApi } from "./chat";
 import type { PendingPrompt } from "./promptModels";
 import type { DesktopProcess, ProcessObservationError, ProcessScope } from "./processes";
-import type { SubscriptionConnection, SubscriptionBinding, SubscriptionUsage } from "./subscriptionUsage";
+import type {
+  SubscriptionConnection,
+  SubscriptionBinding,
+  SubscriptionUsage,
+  UsageLoginInstructions,
+  UsageLoginStatus,
+} from "./subscriptionUsage";
 
 export type ApiSubscription = Readonly<{
   close(): void;
@@ -101,10 +107,11 @@ export type ApiSubscription = Readonly<{
 
 export interface ApiService {
   speechAvailability(): Promise<SpeechAvailable | null>;
-  getSubscriptionConnections(): Promise<readonly SubscriptionConnection[]>;
+getSubscriptionConnections(): Promise<readonly SubscriptionConnection[]>;
   getSubscriptionBinding(sessionID: string): Promise<SubscriptionBinding | null>;
   getSubscriptionUsage(connectionID: string): Promise<SubscriptionUsage | null>;
-  readonly chat: ChatApi;
+  startUsageLogin(connectionID: string): Promise<UsageLoginInstructions>;
+  pollUsageLogin(connectionID: string, loginID: string): Promise<UsageLoginStatus>;  readonly chat: ChatApi;
 
   observeProcesses(target: ProcessScope): Stream.Stream<readonly DesktopProcess[], ProcessObservationError>;
   killProcess(processID: string): Promise<void>;

@@ -122,9 +122,12 @@ export class ApiClient implements ApiService {
   getSubscriptionConnections = async () => subscriptionUsage.getSubscriptionConnections(this.#transport);
   getSubscriptionBinding = async (sessionID: string) =>
     subscriptionUsage.getSubscriptionBinding(this.#transport, sessionID);
-  getSubscriptionUsage = async (connectionID: string) =>
+getSubscriptionUsage = async (connectionID: string) =>
     subscriptionUsage.getSubscriptionUsage(this.#transport, connectionID);
-
+  startUsageLogin = async (connectionID: string) =>
+    subscriptionUsage.startUsageLogin(this.#transport, connectionID);
+  pollUsageLogin = async (connectionID: string, loginID: string) =>
+    subscriptionUsage.pollUsageLogin(this.#transport, connectionID, loginID);
   observeProcesses = (target: ProcessScope) => processes.observeProcesses(this.#transport, target);
   killProcess = async (processID: string) => processes.killProcess(this.#transport, processID);
 

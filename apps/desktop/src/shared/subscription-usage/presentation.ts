@@ -3,9 +3,8 @@ export function presentUsageWindow(
     usedPercent: number;
     contributions: Readonly<{ build: number | null; chat: number | null }> | null;
   }>,
-  source: "chatgpt" | "grok" | null,
-) {
-  const used = clamp(window.usedPercent);
+  source: "chatgpt" | "grok" | "opencode-go" | "qwen-cloud" | null,
+) {  const used = clamp(window.usedPercent);
   const percent = source === "grok" ? used : 100 - used;
   const supplied = window.contributions;
   const contributions =
