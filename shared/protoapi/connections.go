@@ -40,7 +40,9 @@ var connectionProtocolValues = map[authpb.ConnectionProtocol]config.ConnectionPr
 
 var connectionUsageValues = map[authpb.ConnectionUsage]config.ConnectionUsage{
 	authpb.ConnectionUsage_CONNECTION_USAGE_OPENCODE_GO: config.ConnectionUsageOpenCodeGo,
+	authpb.ConnectionUsage_CONNECTION_USAGE_QWEN_CLOUD:  config.ConnectionUsageQwenCloud,
 }
+
 func connectionUsageToProto(usage config.ConnectionUsage) (authpb.ConnectionUsage, bool) {
 	for wire, native := range connectionUsageValues {
 		if native == usage {

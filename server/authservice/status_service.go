@@ -95,9 +95,10 @@ func (s *StatusService) GetStatus(ctx context.Context, req *authpb.GetStatusRequ
 	}
 	return &authpb.Status{
 		Resolution: resolution,
-Subscription: subscriptionStatus(
-			ctx, snapshot, s.connections.apiKey, req.SkipSubscriptionUsage,
-		),	}, nil
+		Subscription: subscriptionStatus(
+			ctx, s.connections.manager, snapshot, s.connections.apiKey, req.SkipSubscriptionUsage,
+		),
+	}, nil
 }
 
 func unavailableStatus(err error) *authpb.Status {
@@ -114,27 +115,36 @@ func statusConnectionUsage(usage *config.ConnectionUsage) (*authpb.ConnectionUsa
 		return nil, nil
 	}
 	switch *usage {
-case config.ConnectionUsageOpenCodeGo:
+	case config.ConnectionUsageOpenCodeGo:
 		value := authpb.ConnectionUsage_CONNECTION_USAGE_OPENCODE_GO
 		return &value, nil
-	default:		return nil, fmt.Errorf("unsupported connection usage %q", *usage)
+	case config.ConnectionUsageQwenCloud:
+		value := authpb.ConnectionUsage_CONNECTION_USAGE_QWEN_CLOUD
+		return &value, nil
+	default:
+		return nil, fmt.Errorf("unsupported connection usage %q", *usage)
 	}
 }
 
 func subscriptionStatus(
 	ctx context.Context,
+	manager *auth.Manager,
 	snapshot connectionSnapshot,
 	resolveAPIKey statusAPIKeyResolver,
 	skipUsage bool,
-) *authpb.SubscriptionFacts {	if skipUsage {
+) *authpb.SubscriptionFacts {
+	if skipUsage {
 		return &authpb.SubscriptionFacts{}
 	}
 	definition := snapshot.connection.Definition
 	if definition.Usage != nil {
-switch *definition.Usage {
+		switch *definition.Usage {
 		case config.ConnectionUsageOpenCodeGo:
 			return openCodeGoSubscriptionFacts(ctx, snapshot, resolveAPIKey)
-		}	}
+		case config.ConnectionUsageQwenCloud:
+			return qwenSubscriptionFacts(ctx, manager, snapshot.connection.ID)
+		}
+	}
 	credential := snapshot.oauth
 	if credential == nil {
 		return &authpb.SubscriptionFacts{}

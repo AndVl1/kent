@@ -7,7 +7,7 @@ import (
 )
 
 func TestConnectionHeadersAndUsageDeclaration(t *testing.T) {
-_, _, app := loadConfigTestFileApp(t, `
+	_, _, app := loadConfigTestFileApp(t, `
 [connections.opencode]
 protocol = "responses"
 endpoint = "https://opencode.ai/inference/go/openai/v1"
@@ -15,12 +15,13 @@ environment_variable = "OPENCODE_API_KEY"
 usage = "opencode-go"
 headers = { "x-opencode-session" = "constant-session-id" }
 
-[connections.custom]
+[connections.qwen]
 protocol = "responses"
-endpoint = "https://example.invalid/v1"
-environment_variable = "EXAMPLE_API_KEY"
+endpoint = "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"
+environment_variable = "DASHSCOPE_API_KEY"
+usage = "qwen-cloud"
 
-[connections.custom.headers]
+[connections.qwen.headers]
 "X-Custom-Header" = "custom-value"
 "x-another" = "another-value"
 `, LoadOptions{})
@@ -37,18 +38,19 @@ environment_variable = "EXAMPLE_API_KEY"
 		t.Fatalf("validate opencode connection: %v", err)
 	}
 
-	custom := app.Settings.Connections["custom"]
-	wantHeaders := map[string]string{"X-Custom-Header": "custom-value", "X-Another": "another-value"}
-	if !reflect.DeepEqual(custom.Headers, wantHeaders) {
-		t.Fatalf("custom headers = %#v, want %#v", custom.Headers, wantHeaders)
+	qwen := app.Settings.Connections["qwen"]
+	wantQwenHeaders := map[string]string{"X-Custom-Header": "custom-value", "X-Another": "another-value"}
+	if !reflect.DeepEqual(qwen.Headers, wantQwenHeaders) {
+		t.Fatalf("qwen headers = %#v, want %#v", qwen.Headers, wantQwenHeaders)
 	}
-	if custom.Usage != nil {
-		t.Fatalf("custom usage = %v, want nil", custom.Usage)
+	if qwen.Usage == nil || *qwen.Usage != ConnectionUsageQwenCloud {
+		t.Fatalf("qwen usage = %v, want %q", qwen.Usage, ConnectionUsageQwenCloud)
 	}
-	if err := custom.Validate(); err != nil {
-		t.Fatalf("validate custom connection: %v", err)
+	if err := qwen.Validate(); err != nil {
+		t.Fatalf("validate qwen connection: %v", err)
 	}
 }
+
 func TestConnectionHeadersAllowedForAllProtocols(t *testing.T) {
 	for _, test := range []struct {
 		protocol string
@@ -167,7 +169,7 @@ usage = "opencode-go"`,
 			body: `protocol = "responses"
 endpoint = "http://localhost:1234/v1"
 environment_variable = ""
-usage = "opencode-go"`,
+usage = "qwen-cloud"`,
 		},
 		{
 			name: "chatgpt",
@@ -177,7 +179,7 @@ usage = "opencode-go"`,
 		{
 			name: "grok oauth",
 			body: `protocol = "grok-oauth-api"
-usage = "opencode-go"`,
+usage = "qwen-cloud"`,
 		},
 		{
 			name: "grok api key",
@@ -189,7 +191,7 @@ usage = "opencode-go"`,
 			name: "deepseek api key",
 			body: `protocol = "deepseek-api-key"
 environment_variable = "DEEPSEEK_API_KEY"
-usage = "opencode-go"`,
+usage = "qwen-cloud"`,
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {

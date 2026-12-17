@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -660,6 +662,529 @@ func TestOpenCodeGoStatusMissingKeyReportsEnvironmentVariable(t *testing.T) {
 		subscription.GetFailure() == nil || !strings.Contains(subscription.GetFailure().GetCause(), "OPENCODE_API_KEY") ||
 		len(subscription.GetWindows()) != 0 || requests != 0 {
 		t.Fatalf("OpenCode Go missing key facts = %+v, requests=%d", subscription, requests)
+	}
+}
+
+const (
+	qwenUsageAccessTokenForTest  = "qwen-usage-access-secret"
+	qwenUsageDerivedTokenForTest = "qwen-usage-derived-secret"
+)
+
+func qwenUsageCredentialManager(t *testing.T, credential *auth.UsageCredential) *auth.Manager {
+	t.Helper()
+	manager := auth.NewManager(auth.NewMemoryStore(auth.EmptyState()), nil)
+	if credential != nil {
+		if err := manager.SaveUsageCredential(t.Context(), "qwen", *credential); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return manager
+}
+
+func assertQwenUsageFailure(
+	t *testing.T,
+	facts *authpb.SubscriptionFacts,
+	classification authpb.SubscriptionFailureClassification,
+) {
+	t.Helper()
+	if facts == nil || !facts.GetApplicable() ||
+		facts.GetQuotaSource() != authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD ||
+		facts.GetFailure() == nil || facts.GetFailure().GetCause() == "" ||
+		facts.GetFailureClassification() != classification ||
+		len(facts.GetWindows()) != 0 || facts.Plan != nil {
+		t.Fatalf("Qwen usage failure facts = %+v, want classification %s", facts, classification)
+	}
+	if strings.Contains(facts.GetFailure().GetCause(), qwenUsageAccessTokenForTest) ||
+		strings.Contains(facts.GetFailure().GetCause(), qwenUsageDerivedTokenForTest) {
+		t.Fatalf("Qwen usage failure leaked a credential: %s", facts.GetFailure().GetCause())
+	}
+}
+
+func TestQwenUsageDerivesCLIAccessTokenWithRequestShape(t *testing.T) {
+	manager := qwenUsageCredentialManager(t, &auth.UsageCredential{AccessToken: qwenUsageAccessTokenForTest, ExpiresAt: time.Now().UTC().Add(time.Hour)})
+	var method, requestURL, authorization, contentType, userAgent string
+	var body []byte
+	withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+		method, requestURL = request.Method, request.URL.String()
+		authorization, contentType, userAgent = request.Header.Get("Authorization"), request.Header.Get("Content-Type"), request.Header.Get("User-Agent")
+		body, _ = io.ReadAll(request.Body)
+		return statusJSONResponse(http.StatusOK, `{"code":"200","successResponse":true,"data":{"cliAccessToken":"`+qwenUsageDerivedTokenForTest+`"}}`, request), nil
+	})
+	token, failure := qwenUsageCLIAccessToken(t.Context(), manager, "qwen")
+	if failure != nil || token != qwenUsageDerivedTokenForTest {
+		t.Fatalf("Qwen usage derived token = %q, failure = %+v", token, failure)
+	}
+	if method != http.MethodPost || requestURL != "https://cli.qwencloud.com/data/v2/api.json" ||
+		authorization != "Bearer "+qwenUsageAccessTokenForTest || contentType != "application/json" || userAgent != "kent/dev" {
+		t.Fatalf("Qwen usage request = %s %s authorization %q content-type %q user-agent %q",
+			method, requestURL, authorization, contentType, userAgent)
+	}
+	var decoded struct {
+		Product string                     `json:"product"`
+		Action  string                     `json:"action"`
+		Version string                     `json:"version"`
+		Region  string                     `json:"region"`
+		Params  map[string]json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(body, &decoded); err != nil {
+		t.Fatalf("decode Qwen usage request body: %v", err)
+	}
+	if decoded.Product != "ModelStudioRegional" || decoded.Action != "GenerateCLIAccessToken" ||
+		decoded.Version != "2026-02-10" || decoded.Region != "ap-southeast-1" || decoded.Params == nil || len(decoded.Params) != 0 {
+		t.Fatalf("Qwen usage request body = %+v", decoded)
+	}
+}
+
+func TestQwenUsageDerivedTokenValidationFailures(t *testing.T) {
+	derivedBody := func(token string) string {
+		return `{"code":"200","successResponse":true,"data":{"cliAccessToken":` + fmt.Sprintf("%q", token) + `}}`
+	}
+	for _, tc := range []struct {
+		name           string
+		statusCode     int
+		body           string
+		classification authpb.SubscriptionFailureClassification
+	}{
+		{name: "outer code not 200", body: `{"code":"400","successResponse":true,"data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`},
+		{name: "missing outer code", body: `{"successResponse":true,"data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`},
+		{name: "success response false", body: `{"code":"200","successResponse":false,"data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`},
+		{name: "missing success response", body: `{"code":"200","data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`},
+		{name: "missing data", body: `{"code":"200","successResponse":true}`},
+		{name: "null data", body: `{"code":"200","successResponse":true,"data":null}`},
+		{name: "missing cli access token", body: `{"code":"200","successResponse":true,"data":{}}`},
+		{name: "empty cli access token", body: derivedBody("")},
+		{name: "whitespace cli access token", body: derivedBody("derived token with spaces")},
+		{name: "same as access token", body: derivedBody(qwenUsageAccessTokenForTest)},
+		{name: "malformed JSON", body: `{`},
+		{name: "unauthorized", statusCode: http.StatusUnauthorized, body: `{"error":"unauthorized"}`, classification: authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED},
+		{name: "forbidden", statusCode: http.StatusForbidden, body: `{"error":"forbidden"}`, classification: authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED},
+		{name: "server error", statusCode: http.StatusInternalServerError, body: `{"error":"upstream failure"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			statusCode := tc.statusCode
+			if statusCode == 0 {
+				statusCode = http.StatusOK
+			}
+			manager := qwenUsageCredentialManager(t, &auth.UsageCredential{
+				AccessToken: qwenUsageAccessTokenForTest,
+				ExpiresAt:   time.Now().UTC().Add(time.Hour),
+			})
+			withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+				return statusJSONResponse(statusCode, tc.body, request), nil
+			})
+			token, failure := qwenUsageCLIAccessToken(t.Context(), manager, "qwen")
+			if token != "" {
+				t.Fatalf("Qwen usage derived token = %q, want empty", token)
+			}
+			assertQwenUsageFailure(t, failure, tc.classification)
+		})
+	}
+}
+
+func qwenDerivedTokenResponseBody() string {
+	return `{"code":"200","successResponse":true,"data":{"cliAccessToken":"` + qwenUsageDerivedTokenForTest + `"}}`
+}
+
+func qwenCSDataEnvelopeWithBusiness(businessJSON string) string {
+	return `{"code":"200","successResponse":true,"data":{"success":true,"errorCode":"","DataV2":{"ret":["SUCCESS::"],"data":` + businessJSON + `}}}`
+}
+
+func qwenCSDataSuccessBody(businessData string) string {
+	return qwenCSDataEnvelopeWithBusiness(
+		`{"code":"SUCCESS","success":true,"failed":false,"data":` + businessData + `}`,
+	)
+}
+
+func qwenCloudStatusTestService(t *testing.T, credential *auth.UsageCredential) (*StatusService, string) {
+	t.Helper()
+	id := config.ConnectionID("qwen-cloud")
+	manager := auth.NewManager(auth.NewMemoryStore(auth.EmptyState()), nil)
+	if credential != nil {
+		if err := manager.SaveUsageCredential(t.Context(), id, *credential); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolver := authServiceResolver(t, manager, func(string) (string, bool) { return "dashscope-key", true })
+	endpoint := "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1"
+	environmentVariable := "DASHSCOPE_API_KEY"
+	usage := config.ConnectionUsageQwenCloud
+	if err := config.AddProviderConnection(filepath.Join(resolver.root, "config.toml"), id, config.ProviderConnection{
+		Protocol:            config.ConnectionResponses,
+		Endpoint:            &endpoint,
+		EnvironmentVariable: &environmentVariable,
+		Usage:               &usage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return NewStatusService(resolver, nil), string(id)
+}
+
+type capturedQwenStatusRequest struct {
+	method        string
+	requestURL    string
+	authorization string
+	contentType   string
+	userAgent     string
+	body          []byte
+}
+
+func captureQwenStatusRequest(request *http.Request) (capturedQwenStatusRequest, error) {
+	body, err := io.ReadAll(request.Body)
+	if err != nil {
+		return capturedQwenStatusRequest{}, err
+	}
+	return capturedQwenStatusRequest{
+		method:        request.Method,
+		requestURL:    request.URL.String(),
+		authorization: request.Header.Get("Authorization"),
+		contentType:   request.Header.Get("Content-Type"),
+		userAgent:     request.Header.Get("User-Agent"),
+		body:          body,
+	}, nil
+}
+
+func qwenCSDataFormParams(t *testing.T, request capturedQwenStatusRequest) (url.Values, string, map[string]json.RawMessage) {
+	t.Helper()
+	form, err := url.ParseQuery(string(request.body))
+	if err != nil {
+		t.Fatalf("parse Qwen cs-data form: %v", err)
+	}
+	var params struct {
+		API  string          `json:"Api"`
+		V    string          `json:"V"`
+		Data json.RawMessage `json:"Data"`
+	}
+	if err := json.Unmarshal([]byte(form.Get("params")), &params); err != nil {
+		t.Fatalf("decode Qwen cs-data params: %v", err)
+	}
+	if params.V != "1.0" {
+		t.Fatalf("Qwen cs-data params version = %q", params.V)
+	}
+	var data map[string]json.RawMessage
+	if err := json.Unmarshal(params.Data, &data); err != nil {
+		t.Fatalf("decode Qwen cs-data params Data: %v", err)
+	}
+	return form, params.API, data
+}
+
+func assertQwenCornerstoneParam(t *testing.T, data map[string]json.RawMessage) {
+	t.Helper()
+	raw, present := data["cornerstoneParam"]
+	if !present {
+		t.Fatalf("Qwen cs-data params missing cornerstoneParam: %v", data)
+	}
+	var cornerstone map[string]any
+	if err := json.Unmarshal(raw, &cornerstone); err != nil {
+		t.Fatalf("decode Qwen cs-data cornerstoneParam: %v", err)
+	}
+	want := map[string]any{
+		"protocol":       "V2",
+		"console":        "ONE_CONSOLE",
+		"xsp_lang":       "en-US",
+		"productCode":    "p_efm",
+		"switchUserType": float64(3),
+		"consoleSite":    "QWENCLOUD",
+	}
+	if len(cornerstone) != len(want) {
+		t.Fatalf("Qwen cs-data cornerstoneParam = %v", cornerstone)
+	}
+	for key, value := range want {
+		if cornerstone[key] != value {
+			t.Fatalf("Qwen cs-data cornerstoneParam[%q] = %v, want %v", key, cornerstone[key], value)
+		}
+	}
+}
+
+func TestQwenStatusReportsTokenPlanUsageFromSubscriptionAndUsage(t *testing.T) {
+	t.Setenv("PATH", t.TempDir())
+	service, id := qwenCloudStatusTestService(t, &auth.UsageCredential{
+		AccessToken: qwenUsageAccessTokenForTest,
+		ExpiresAt:   time.Now().UTC().Add(time.Hour),
+	})
+	resetAt := time.Date(2027, 1, 9, 21, 26, 23, 0, time.UTC)
+	var requests []capturedQwenStatusRequest
+	withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+		captured, err := captureQwenStatusRequest(request)
+		if err != nil {
+			return nil, err
+		}
+		requests = append(requests, captured)
+		if request.URL.Host == "cli.qwencloud.com" {
+			return statusJSONResponse(http.StatusOK, qwenDerivedTokenResponseBody(), request), nil
+		}
+		if request.URL.Host != "ap-southeast-1-cs-data.qwencloud.com" {
+			return nil, fmt.Errorf("unexpected Qwen request URL %s", request.URL)
+		}
+		form, api, data := qwenCSDataFormParams(t, captured)
+		if form.Get("region") != "ap-southeast-1" {
+			return nil, fmt.Errorf("Qwen cs-data region = %q", form.Get("region"))
+		}
+		switch api {
+		case qwenCloudTokenPlanSubscriptionAPI:
+			if len(data) != 2 || string(data["commodityCode"]) != `"`+qwenCloudTokenPlanCommodityCode+`"` {
+				return nil, fmt.Errorf("Qwen cs-data subscription Data = %v", data)
+			}
+			return statusJSONResponse(http.StatusOK, qwenCSDataSuccessBody(
+				`{"status":"VALID","specCode":"standard","instanceCode":"instance"}`,
+			), request), nil
+		case qwenCloudTokenPlanUsageAPI:
+			if len(data) != 1 {
+				return nil, fmt.Errorf("Qwen cs-data usage Data = %v", data)
+			}
+			return statusJSONResponse(http.StatusOK, qwenCSDataSuccessBody(
+				fmt.Sprintf(`{"per1WeekPercentage":0.21,"per1WeekResetTime":%d}`, resetAt.UnixMilli()),
+			), request), nil
+		default:
+			return nil, fmt.Errorf("unexpected Qwen cs-data api %q", api)
+		}
+	})
+	status, err := service.GetStatus(t.Context(), &authpb.GetStatusRequest{
+		Provider: &authpb.ProviderSelection{ConnectionId: id},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts := status.GetResolution().GetKnown()
+	if facts == nil || facts.GetUsage() != authpb.ConnectionUsage_CONNECTION_USAGE_QWEN_CLOUD {
+		t.Fatalf("Qwen Cloud status usage facts = %+v", facts)
+	}
+	subscription := status.GetSubscription()
+	if !subscription.GetApplicable() || subscription.GetFailure() != nil ||
+		subscription.GetPlan() != "standard" ||
+		subscription.GetQuotaSource() != authpb.SubscriptionQuotaSource_SUBSCRIPTION_QUOTA_SOURCE_QWEN_CLOUD ||
+		len(subscription.GetWindows()) != 1 {
+		t.Fatalf("Qwen Cloud Token Plan subscription = %+v", subscription)
+	}
+	window := subscription.GetWindows()[0]
+	if window.GetBucket() != authpb.SubscriptionWindowBucket_SUBSCRIPTION_WINDOW_BUCKET_DEFAULT ||
+		window.GetDurationSeconds() != qwenCloudTokenPlanWeeklySeconds ||
+		math.Abs(window.GetUsedPercent()-21) > 1e-9 ||
+		!window.GetResetAt().AsTime().Equal(resetAt) {
+		t.Fatalf("Qwen Cloud Token Plan window = %+v", window)
+	}
+	if len(requests) != 3 {
+		t.Fatalf("Qwen Cloud status made %d requests, want 3", len(requests))
+	}
+	if requests[0].authorization != "Bearer "+qwenUsageAccessTokenForTest {
+		t.Fatalf("Qwen Cloud derived token Authorization = %q", requests[0].authorization)
+	}
+	for index, wantAPI := range []string{qwenCloudTokenPlanSubscriptionAPI, qwenCloudTokenPlanUsageAPI} {
+		request := requests[index+1]
+		parsed, err := url.Parse(request.requestURL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		query := parsed.Query()
+		if request.method != http.MethodPost ||
+			len(query) != 3 ||
+			parsed.Scheme != "https" || parsed.Host != "ap-southeast-1-cs-data.qwencloud.com" ||
+			parsed.Path != "/cli/api.json" ||
+			query.Get("action") != qwenCloudGatewayAction ||
+			query.Get("product") != qwenCloudGatewayProduct || query.Get("api") != wantAPI {
+			t.Fatalf("Qwen cs-data request %d = %+v (%s)", index, request, request.requestURL)
+		}
+		if request.authorization != "Bearer "+qwenUsageDerivedTokenForTest ||
+			request.contentType != "application/x-www-form-urlencoded" ||
+			request.userAgent != statusUserAgent {
+			t.Fatalf("Qwen cs-data request %d headers = %+v", index, request)
+		}
+		_, api, data := qwenCSDataFormParams(t, request)
+		if api != wantAPI {
+			t.Fatalf("Qwen cs-data request %d api = %q, want %q", index, api, wantAPI)
+		}
+		assertQwenCornerstoneParam(t, data)
+	}
+}
+
+func TestQwenStatusMissingOrExpiredCredentialRequiresSignIn(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		credential *auth.UsageCredential
+	}{
+		{name: "missing"},
+		{name: "expired", credential: &auth.UsageCredential{
+			AccessToken: qwenUsageAccessTokenForTest,
+			ExpiresAt:   time.Now().UTC().Add(-time.Minute),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, id := qwenCloudStatusTestService(t, tc.credential)
+			requests := 0
+			withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+				requests++
+				return nil, errors.New("unexpected HTTP request")
+			})
+			status, err := service.GetStatus(t.Context(), &authpb.GetStatusRequest{
+				Provider: &authpb.ProviderSelection{ConnectionId: id},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			facts := status.GetResolution().GetKnown()
+			if facts == nil || facts.GetUsage() != authpb.ConnectionUsage_CONNECTION_USAGE_QWEN_CLOUD {
+				t.Fatalf("Qwen Cloud status usage facts = %+v", facts)
+			}
+			assertQwenUsageFailure(
+				t, status.GetSubscription(),
+				authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED,
+			)
+			if requests != 0 {
+				t.Fatalf("Qwen Cloud status made %d HTTP requests without a credential", requests)
+			}
+		})
+	}
+}
+
+func TestQwenStatusTokenPlanFailureBranches(t *testing.T) {
+	weeklyUsage := fmt.Sprintf(`{"per1WeekPercentage":0.2,"per1WeekResetTime":%d}`, time.Date(2027, 1, 9, 21, 26, 23, 0, time.UTC).UnixMilli())
+	validSubscription := `{"status":"VALID","specCode":"standard"}`
+	for _, tc := range []struct {
+		name               string
+		subscriptionStatus int
+		subscriptionBody   string
+		usageStatus        int
+		usageBody          string
+		classification     authpb.SubscriptionFailureClassification
+	}{
+		{name: "subscription outer code not 200", subscriptionBody: `{"code":"400","successResponse":true,"data":{"success":true,"errorCode":"","DataV2":{"ret":["SUCCESS::"],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription missing outer code", subscriptionBody: `{"successResponse":true,"data":{"success":true,"errorCode":"","DataV2":{"ret":["SUCCESS::"],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription outer successResponse false", subscriptionBody: `{"code":"200","successResponse":false,"data":{"success":true,"errorCode":"","DataV2":{"ret":["SUCCESS::"],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription missing outer successResponse", subscriptionBody: `{"code":"200","data":{"success":true,"errorCode":"","DataV2":{"ret":["SUCCESS::"],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription missing gateway envelope", subscriptionBody: `{"code":"200","successResponse":true}`},
+		{name: "subscription gateway missing success", subscriptionBody: `{"code":"200","successResponse":true,"data":{"errorCode":"","DataV2":{"ret":["SUCCESS::"],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription gateway success false", subscriptionBody: `{"code":"200","successResponse":true,"data":{"success":false,"errorCode":"","DataV2":{"ret":["SUCCESS::"],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription gateway error code", subscriptionBody: `{"code":"200","successResponse":true,"data":{"success":true,"errorCode":"Gateway.Error","DataV2":{"ret":["SUCCESS::"],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription missing DataV2", subscriptionBody: `{"code":"200","successResponse":true,"data":{"success":true,"errorCode":""}}`},
+		{name: "subscription ret not successful", subscriptionBody: `{"code":"200","successResponse":true,"data":{"success":true,"errorCode":"","DataV2":{"ret":["FAIL::rejected"],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription ret empty", subscriptionBody: `{"code":"200","successResponse":true,"data":{"success":true,"errorCode":"","DataV2":{"ret":[],"data":{"code":"SUCCESS","success":true,"data":` + validSubscription + `}}}}`},
+		{name: "subscription missing business envelope", subscriptionBody: `{"code":"200","successResponse":true,"data":{"success":true,"errorCode":"","DataV2":{"ret":["SUCCESS::"]}}}`},
+		{name: "subscription business code not SUCCESS", subscriptionBody: qwenCSDataEnvelopeWithBusiness(`{"code":"FAIL","success":true,"data":` + validSubscription + `}`)},
+		{name: "subscription business missing code", subscriptionBody: qwenCSDataEnvelopeWithBusiness(`{"success":true,"data":` + validSubscription + `}`)},
+		{name: "subscription business success false", subscriptionBody: qwenCSDataEnvelopeWithBusiness(`{"code":"SUCCESS","success":false,"data":` + validSubscription + `}`)},
+		{name: "subscription business missing success", subscriptionBody: qwenCSDataEnvelopeWithBusiness(`{"code":"SUCCESS","data":` + validSubscription + `}`)},
+		{name: "subscription business failed true", subscriptionBody: qwenCSDataEnvelopeWithBusiness(`{"code":"SUCCESS","success":true,"failed":true,"data":` + validSubscription + `}`)},
+		{name: "subscription missing data", subscriptionBody: qwenCSDataEnvelopeWithBusiness(`{"code":"SUCCESS","success":true,"failed":false}`)},
+		{name: "subscription null data", subscriptionBody: qwenCSDataSuccessBody(`null`)},
+		{name: "subscription status not VALID", subscriptionBody: qwenCSDataSuccessBody(`{"status":"INVALID","specCode":"standard"}`)},
+		{name: "subscription missing status", subscriptionBody: qwenCSDataSuccessBody(`{"specCode":"standard"}`)},
+		{name: "subscription blank specCode", subscriptionBody: qwenCSDataSuccessBody(`{"status":"VALID","specCode":"  "}`)},
+		{name: "subscription missing specCode", subscriptionBody: qwenCSDataSuccessBody(`{"status":"VALID"}`)},
+		{name: "usage outer code not 200", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: `{"code":"500","successResponse":true,"data":{"success":true,"errorCode":"","DataV2":{"ret":["SUCCESS::"],"data":{"code":"SUCCESS","success":true,"data":` + weeklyUsage + `}}}}`, usageStatus: http.StatusOK},
+		{name: "usage missing data", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataEnvelopeWithBusiness(`{"code":"SUCCESS","success":true,"failed":false}`), usageStatus: http.StatusOK},
+		{name: "usage null data", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(`null`), usageStatus: http.StatusOK},
+		{name: "usage empty object", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(`{}`), usageStatus: http.StatusOK},
+		{name: "usage negative percentage", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(fmt.Sprintf(`{"per1WeekPercentage":-0.1,"per1WeekResetTime":%d}`, time.Date(2027, 1, 9, 21, 26, 23, 0, time.UTC).UnixMilli())), usageStatus: http.StatusOK},
+		{name: "usage percentage above one", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(fmt.Sprintf(`{"per1WeekPercentage":1.5,"per1WeekResetTime":%d}`, time.Date(2027, 1, 9, 21, 26, 23, 0, time.UTC).UnixMilli())), usageStatus: http.StatusOK},
+		{name: "usage missing reset", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(`{"per1WeekPercentage":0.2}`), usageStatus: http.StatusOK},
+		{name: "usage zero reset", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(`{"per1WeekPercentage":0.2,"per1WeekResetTime":0}`), usageStatus: http.StatusOK},
+		{name: "usage negative reset", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(`{"per1WeekPercentage":0.2,"per1WeekResetTime":-1}`), usageStatus: http.StatusOK},
+		{name: "usage fractional reset", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(`{"per1WeekPercentage":0.2,"per1WeekResetTime":1.5}`), usageStatus: http.StatusOK},
+		{name: "usage monthly missing reset", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: qwenCSDataSuccessBody(`{"per1WeekPercentage":null,"per1MonthPercentage":0.5}`), usageStatus: http.StatusOK},
+		{name: "usage malformed JSON", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: `{`, usageStatus: http.StatusOK},
+		{name: "usage gateway NotLogined", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: `{"code":"200","successResponse":true,"data":{"success":false,"errorCode":"BailianGateway.Login.NotLogined"}}`, usageStatus: http.StatusOK, classification: authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED},
+		{name: "usage unauthorized", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: `{"error":"unauthorized"}`, usageStatus: http.StatusUnauthorized, classification: authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED},
+		{name: "usage forbidden", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: `{"error":"forbidden"}`, usageStatus: http.StatusForbidden, classification: authpb.SubscriptionFailureClassification_SUBSCRIPTION_FAILURE_CLASSIFICATION_USAGE_SIGN_IN_REQUIRED},
+		{name: "usage server error", subscriptionBody: qwenCSDataSuccessBody(validSubscription), usageBody: `{"error":"upstream failure"}`, usageStatus: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, id := qwenCloudStatusTestService(t, &auth.UsageCredential{
+				AccessToken: qwenUsageAccessTokenForTest,
+				ExpiresAt:   time.Now().UTC().Add(time.Hour),
+			})
+			requests := 0
+			withStatusTransport(t, func(request *http.Request) (*http.Response, error) {
+				requests++
+				if request.URL.Host == "cli.qwencloud.com" {
+					return statusJSONResponse(http.StatusOK, qwenDerivedTokenResponseBody(), request), nil
+				}
+				captured, err := captureQwenStatusRequest(request)
+				if err != nil {
+					return nil, err
+				}
+				_, api, _ := qwenCSDataFormParams(t, captured)
+				statusCode := tc.subscriptionStatus
+				body := tc.subscriptionBody
+				if api == qwenCloudTokenPlanUsageAPI {
+					if tc.usageBody == "" {
+						return statusJSONResponse(http.StatusInternalServerError, `{"error":"unexpected usage request"}`, request), nil
+					}
+					statusCode = tc.usageStatus
+					body = tc.usageBody
+				}
+				if statusCode == 0 {
+					statusCode = http.StatusOK
+				}
+				return statusJSONResponse(statusCode, body, request), nil
+			})
+			status, err := service.GetStatus(t.Context(), &authpb.GetStatusRequest{
+				Provider: &authpb.ProviderSelection{ConnectionId: id},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertQwenUsageFailure(t, status.GetSubscription(), tc.classification)
+			wantRequests := 2
+			if tc.usageBody != "" {
+				wantRequests = 3
+			}
+			if requests != wantRequests {
+				t.Fatalf("Qwen Cloud status made %d requests, want %d", requests, wantRequests)
+			}
+		})
+	}
+}
+
+func TestQwenTokenPlanUsageWindowSelection(t *testing.T) {
+	weeklyReset := time.Date(2027, 1, 5, 8, 0, 0, 0, time.UTC)
+	monthlyReset := time.Date(2027, 2, 1, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name        string
+		body        string
+		duration    uint32
+		usedPercent float64
+		resetAt     time.Time
+	}{
+		{
+			name:        "weekly selected over monthly",
+			body:        fmt.Sprintf(`{"per1WeekPercentage":0.5,"per1WeekResetTime":%d,"per1MonthPercentage":0.25,"per1MonthResetTime":%d}`, weeklyReset.UnixMilli(), monthlyReset.UnixMilli()),
+			duration:    qwenCloudTokenPlanWeeklySeconds,
+			usedPercent: 50,
+			resetAt:     weeklyReset,
+		},
+		{
+			name:        "monthly selected when weekly is null",
+			body:        fmt.Sprintf(`{"per1WeekPercentage":null,"per1MonthPercentage":0.25,"per1MonthResetTime":%d}`, monthlyReset.UnixMilli()),
+			duration:    qwenCloudTokenPlanMonthlySeconds,
+			usedPercent: 25,
+			resetAt:     monthlyReset,
+		},
+		{
+			name:        "zero percent is valid",
+			body:        fmt.Sprintf(`{"per1WeekPercentage":0,"per1WeekResetTime":%d}`, weeklyReset.UnixMilli()),
+			duration:    qwenCloudTokenPlanWeeklySeconds,
+			usedPercent: 0,
+			resetAt:     weeklyReset,
+		},
+		{
+			name:        "full percentage is valid",
+			body:        fmt.Sprintf(`{"per1MonthPercentage":1,"per1MonthResetTime":%d}`, monthlyReset.UnixMilli()),
+			duration:    qwenCloudTokenPlanMonthlySeconds,
+			usedPercent: 100,
+			resetAt:     monthlyReset,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			window, err := qwenTokenPlanUsageWindow(json.RawMessage(tc.body))
+			if err != nil {
+				t.Fatalf("parse Qwen Token Plan usage: %v", err)
+			}
+			if window.GetBucket() != authpb.SubscriptionWindowBucket_SUBSCRIPTION_WINDOW_BUCKET_DEFAULT ||
+				window.GetDurationSeconds() != tc.duration ||
+				math.Abs(window.GetUsedPercent()-tc.usedPercent) > 1e-9 ||
+				!window.GetResetAt().AsTime().Equal(tc.resetAt) {
+				t.Fatalf("Qwen Token Plan window = %+v", window)
+			}
+		})
 	}
 }
 

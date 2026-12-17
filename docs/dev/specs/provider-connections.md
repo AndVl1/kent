@@ -137,12 +137,14 @@
 
 ## Connection Usage Sources
 
-- Global connection configuration must accept an optional `usage` value that selects a subscription usage source. Supported value is `opencode-go`.
+- Global connection configuration must accept an optional `usage` value that selects a subscription usage source. Supported values are `opencode-go` and `qwen-cloud`.
 - A connection may declare `usage` only when its protocol is `responses` and it sets a nonempty `environment_variable`. Unknown usage values and usage on unsupported connections must be rejected.
 - Connections without `usage` must behave unchanged, including API-key, auth-less, and subscription protocols.
 - A connection with `usage = "opencode-go"` must request usage from the provider's usage service using that connection's API-key environment value as a bearer credential. It must report rolling five-hour, weekly seven-day, and monthly thirty-day windows with used percentage and reset time.
-- A connection with a configured usage source must show its usage in the existing status and subscription-usage surfaces, including in the Desktop subscription-usage popup. A connection without a configured usage source must remain omitted from subscription usage.
-- A usage lookup failure, missing credentials, or malformed usage must appear as a failure state for that connection. Empty usage must not appear as success. Usage lookup must not interrupt chat, retry automatically, or switch connections.
+- A connection with `usage = "qwen-cloud"` must obtain Token Plan usage through a server-owned OAuth device sign-in and the provider's Token Plan usage service. Kent must not invoke an external `qwencloud` command. Kent must store the access token and its expiry, may store the non-secret device client identifier for its sign-in, and must not store a refresh token. An expired or missing token must report that sign-in is required without requesting usage or refreshing the token.
+- A connection with a configured usage source must show its usage in the existing status and subscription-usage surfaces, including in the Desktop subscription-usage popup. The CLI and Desktop must let the operator sign in a Qwen Cloud connection. A connection without a configured usage source must remain omitted from subscription usage.
+- A usage lookup failure, missing credentials, malformed usage, or expired sign-in must appear as a failure or sign-in-required state for that connection. Empty usage must not appear as success. Usage lookup must not interrupt chat, retry automatically, or switch connections.
+
 ## Desktop subscription usage
 
 - Desktop must present subscription usage as read-only Provider Connection information. It must omit connections that have no configured usage source and no subscription usage support.

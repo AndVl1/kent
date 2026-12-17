@@ -46,6 +46,8 @@ type AuthBootstrapService interface {
 	GetBootstrapStatus(ctx context.Context, req *authpb.GetBootstrapStatusRequest) (*authpb.BootstrapStatus, error)
 	StartBootstrap(ctx context.Context, req *authpb.StartBootstrapRequest) (*authpb.BootstrapStart, error)
 	CompleteBootstrap(ctx context.Context, req *authpb.CompleteBootstrapRequest) (*authpb.BootstrapCompletion, error)
+	StartUsageLogin(ctx context.Context, req *authpb.StartUsageLoginRequest) (*authpb.UsageLoginInstructions, error)
+	PollUsageLogin(ctx context.Context, req *authpb.PollUsageLoginRequest) (*authpb.UsageLoginStatus, error)
 }
 
 type ConnectionManagementService interface {

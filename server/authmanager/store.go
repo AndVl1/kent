@@ -153,7 +153,7 @@ type MemoryStore struct {
 }
 
 func NewMemoryStore(initial State) *MemoryStore {
-	return &MemoryStore{state: State{Connections: maps.Clone(initial.Connections)}, set: true}
+	return &MemoryStore{state: cloneState(initial), set: true}
 }
 
 func (s *MemoryStore) Load(ctx context.Context) (State, error) {
@@ -168,7 +168,7 @@ func (s *MemoryStore) Load(ctx context.Context) (State, error) {
 	if !s.set {
 		return EmptyState(), nil
 	}
-	return State{Connections: maps.Clone(s.state.Connections)}, nil
+	return cloneState(s.state), nil
 }
 
 func (s *MemoryStore) Save(ctx context.Context, state State) error {
@@ -180,7 +180,19 @@ func (s *MemoryStore) Save(ctx context.Context, state State) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.state = State{Connections: maps.Clone(state.Connections)}
+	s.state = cloneState(state)
 	s.set = true
 	return nil
+}
+
+func cloneState(state State) State {
+	cloned := State{
+		Connections:      maps.Clone(state.Connections),
+		UsageConnections: maps.Clone(state.UsageConnections),
+	}
+	if state.QwenDeviceClientID != nil {
+		value := *state.QwenDeviceClientID
+		cloned.QwenDeviceClientID = &value
+	}
+	return cloned
 }
