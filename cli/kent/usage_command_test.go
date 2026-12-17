@@ -214,6 +214,52 @@ func TestUsageLoginReportsTerminalStates(t *testing.T) {
 	}
 }
 
+func TestUsageLoginFailureHonorsInterruptedContext(t *testing.T) {
+	tests := []struct {
+		name         string
+		cancel       bool
+		err          error
+		wantExit     int
+		wantStderr   string
+		unwantStderr string
+	}{
+		{
+			name:         "canceled context reports interruption",
+			cancel:       true,
+			err:          context.Canceled,
+			wantExit:     130,
+			wantStderr:   "Interrupted",
+			unwantStderr: "canceled",
+		},
+		{
+			name:         "active context reports failure",
+			err:          errors.New("device poll failed"),
+			wantExit:     1,
+			wantStderr:   "device poll failed",
+			unwantStderr: "Interrupted",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			if test.cancel {
+				cancel()
+			}
+			var stderr bytes.Buffer
+			if exitCode := writeUsageLoginFailure(&stderr, ctx, test.err); exitCode != test.wantExit {
+				t.Fatalf("exit code = %d, want %d; stderr=%q", exitCode, test.wantExit, stderr.String())
+			}
+			if !strings.Contains(stderr.String(), test.wantStderr) {
+				t.Fatalf("stderr = %q, want %q", stderr.String(), test.wantStderr)
+			}
+			if strings.Contains(stderr.String(), test.unwantStderr) {
+				t.Fatalf("stderr = %q, must not contain %q", stderr.String(), test.unwantStderr)
+			}
+		})
+	}
+}
+
 func TestUsageLoginReportsRPCFailures(t *testing.T) {
 	connectionID := config.ConnectionID("qwen")
 	notSubscription := serverapi.NewConnectionFailure(
